@@ -58,8 +58,10 @@ namespace Mimalloc
         // Process init flags
         // -------------------------------------------------------
         internal static bool _mi_process_is_initialized = false;
-        private static bool _process_initialized = false;
-        private static int  _process_init_once = 0;
+        private static volatile bool _process_initialized = false;
+        private static readonly object _process_init_lock = new object();
+        private static int _process_done_once;
+        private static int _thread_count;
         private static bool _os_preloading = true;
 
         internal static bool _mi_preloading() => _os_preloading;
@@ -82,21 +84,23 @@ namespace Mimalloc
                 direct[i] = _mi_page_empty;
         }
 
+        private static readonly nuint W = (nuint)MI.MI_INTPTR_SIZE;
+
         // Block sizes for bins 0..MI_BIN_FULL (75 entries), from init.c QNULL table
         private static readonly nuint[] BinBlockSizes = new nuint[75]
         {
-            1 * 8, // bin 0
-            1*8, 2*8, 3*8, 4*8, 5*8, 6*8, 7*8, 8*8,                               // 8 bins
-            10*8,12*8,14*8,16*8,20*8,24*8,28*8,32*8,                               // 8 bins
-            40*8,48*8,56*8,64*8,80*8,96*8,112*8,128*8,                             // 8 bins
-            160*8,192*8,224*8,256*8,320*8,384*8,448*8,512*8,                       // 8 bins
-            640*8,768*8,896*8,1024*8,1280*8,1536*8,1792*8,2048*8,                  // 8 bins
-            2560*8,3072*8,3584*8,4096*8,5120*8,6144*8,7168*8,8192*8,               // 8 bins
-            10240*8,12288*8,14336*8,16384*8,20480*8,24576*8,28672*8,32768*8,       // 8 bins
-            40960*8,49152*8,57344*8,65536*8,81920*8,98304*8,114688*8,131072*8,     // 8 bins
-            163840*8,196608*8,229376*8,262144*8,327680*8,393216*8,458752*8,524288*8,// 8 bins
-            (MI.MI_MEDIUM_OBJ_WSIZE_MAX + 1) * 8,  // bin 73 = MI_BIN_HUGE
-            (MI.MI_MEDIUM_OBJ_WSIZE_MAX + 2) * 8,  // bin 74 = MI_BIN_FULL
+            1 * (nuint)MI.MI_INTPTR_SIZE, // bin 0
+            1*W, 2*W, 3*W, 4*W, 5*W, 6*W, 7*W, 8*W,
+            10*W,12*W,14*W,16*W,20*W,24*W,28*W,32*W,
+            40*W,48*W,56*W,64*W,80*W,96*W,112*W,128*W,
+            160*W,192*W,224*W,256*W,320*W,384*W,448*W,512*W,
+            640*W,768*W,896*W,1024*W,1280*W,1536*W,1792*W,2048*W,
+            2560*W,3072*W,3584*W,4096*W,5120*W,6144*W,7168*W,8192*W,
+            10240*W,12288*W,14336*W,16384*W,20480*W,24576*W,28672*W,32768*W,
+            40960*W,49152*W,57344*W,65536*W,81920*W,98304*W,114688*W,131072*W,
+            163840*W,196608*W,229376*W,262144*W,327680*W,393216*W,458752*W,524288*W,
+            (MI.MI_MEDIUM_OBJ_WSIZE_MAX + 1) * W,
+            (MI.MI_MEDIUM_OBJ_WSIZE_MAX + 2) * W,
         };
 
         private static void InitPageQueues(mi_heap_t* heap)
@@ -140,7 +144,10 @@ namespace Mimalloc
         {
             MiLibc.mi_memzero(tld, (nuint)sizeof(mi_tld_t));
             tld->heap_backing = heap;
-            tld->heaps = heap;
+            // v2.3.2 starts with an empty list; _mi_heap_init pushes the
+            // backing heap exactly once. Starting with `heap` would create
+            // `heap->next == heap`.
+            tld->heaps = null;
             // initialize segments tld
             tld->segments.subproc = _s_subproc_default;
             // stats pointer: use MiStats._mi_stats_main which is a native-allocated struct
@@ -156,7 +163,7 @@ namespace Mimalloc
                 192,224,256,320,384,448,512,640, // 32
                 768,896,1024 // 35
             };
-            for (int i = 0; i < MI.MI_SEGMENT_BIN_MAX && i < sqSizes.Length; i++)
+            for (int i = 0; i <= MI.MI_SEGMENT_BIN_MAX && i < sqSizes.Length; i++)
             {
                 mi_segment_span_queue_t* sq = (mi_segment_span_queue_t*)tld->segments.span_queue_storage + i;
                 sq->first = null; sq->last = null;
@@ -178,6 +185,7 @@ namespace Mimalloc
             _mi_heap_init(heap, tld, 0, false, 0);
             heap->thread_id = MiPlatform.CurrentThreadId();
             _mi_heap_set_default_direct(heap);
+            Interlocked.CompareExchange(ref _thread_count, 1, 0);
         }
 
         // -------------------------------------------------------
@@ -201,6 +209,7 @@ namespace Mimalloc
             _mi_tld_init(tld, heap);
             _mi_heap_init(heap, tld, 0, false, 0);
             _mi_heap_set_default_direct(heap);
+            Interlocked.Increment(ref _thread_count);
 
             MiStats._mi_stat_increase(MiStats.heap_stat_segments(_mi_heap_main_ptr), 0); // no-op stat
             return false; // first init
@@ -209,17 +218,43 @@ namespace Mimalloc
         // -------------------------------------------------------
         // Thread done (cleanup)
         // -------------------------------------------------------
-        public static void _mi_thread_heap_done(mi_heap_t* heap)
+        public static bool _mi_thread_heap_done(mi_heap_t* heap)
         {
-            if (!mi_heap_is_initialized(heap)) return;
-            if (heap == _mi_heap_main_ptr) return;
-            // collect abandoned / delayed frees
+            if (!mi_heap_is_initialized(heap)) return true;
+            if (heap == _mi_heap_main_ptr) return false;
+
             _mi_heap_set_default_direct(_mi_is_main_thread() ? _mi_heap_main_ptr : _mi_heap_empty_ptr);
+            Interlocked.Decrement(ref _thread_count);
+            heap = heap->tld->heap_backing;
+            if (!mi_heap_is_initialized(heap) || heap == _mi_heap_main_ptr) return false;
+
+            // Delete secondary heaps first. Their live pages are absorbed into
+            // the backing heap, matching the v2.3.2 thread shutdown order.
+            mi_heap_t* current = heap->tld->heaps;
+            while (current != null)
+            {
+                mi_heap_t* next = current->next;
+                if (current != heap) mi_heap_delete(current);
+                current = next;
+            }
+
+            // Live pages are detached from this heap and moved to the process
+            // abandoned OS-segment list before thread metadata is released.
+            MiHeap.mi_heap_collect_ex(heap, MiHeap.MI_ABANDON);
+            if (heap->page_count != 0) return false;
+
+            mi_thread_data_t* td = (mi_thread_data_t*)heap;
+            mi_memid_t memid = td->memid;
+            MiOs._mi_os_free(td, (nuint)sizeof(mi_thread_data_t), memid);
+            return false;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool mi_heap_is_initialized(mi_heap_t* heap)
             => heap != null && heap != _mi_heap_empty_ptr && heap->cookie != 0;
+
+        public static int mi_current_thread_count()
+            => Volatile.Read(ref _thread_count);
 
         // -------------------------------------------------------
         // Thread / process init  (mirrors mi_thread_init / mi_process_init)
@@ -227,24 +262,36 @@ namespace Mimalloc
         public static void mi_thread_init()
         {
             mi_process_init();
-            if (!_mi_thread_heap_init()) return; // already initialized
+            if (_mi_thread_heap_init()) return;
+        }
+
+        public static void mi_thread_done()
+        {
+            mi_heap_t* heap = mi_prim_get_default_heap();
+            if (!mi_heap_is_initialized(heap)) return;
+            _mi_thread_heap_done(heap);
         }
 
         public static void mi_process_init()
         {
-            if (!MiAtomic.once(ref _process_init_once)) return;
-            _process_initialized = true;
-            _mi_process_is_initialized = true;
-            _os_preloading = false;
-            MiOs._mi_os_init();
-            MiOptions._mi_options_init();
-            mi_heap_main_init();
-            MiStats.mi_stats_reset();
+            if (_process_initialized) return;
+            lock (_process_init_lock)
+            {
+                if (_process_initialized) return;
+                MiOs._mi_os_init();
+                MiOptions._mi_options_init();
+                mi_heap_main_init();
+                MiStats.mi_stats_reset();
+                _os_preloading = false;
+                _mi_process_is_initialized = true;
+                _process_initialized = true;
+            }
         }
 
         public static void mi_process_done()
         {
             if (!_mi_process_is_initialized) return;
+            if (Interlocked.Exchange(ref _process_done_once, 1) != 0) return;
             mi_heap_t* heap = mi_prim_get_default_heap();
             if (heap != null)
                 mi_heap_collect(heap, true);
@@ -267,12 +314,23 @@ namespace Mimalloc
             return (heap->tld->heap_backing != null ? heap->tld->heap_backing : heap);
         }
 
+        public static mi_heap_t* mi_heap_set_default(mi_heap_t* heap)
+        {
+            mi_heap_t* previous = mi_heap_get_default();
+            mi_heap_t* next = heap == null ? previous->tld->heap_backing : heap;
+            if (!mi_heap_is_initialized(next) || next->thread_id != MiPlatform.CurrentThreadId())
+                return previous;
+            _mi_heap_set_default_direct(next);
+            return previous;
+        }
+
         public static mi_heap_t* mi_heap_new()
         {
             mi_heap_t* bheap = mi_heap_get_backing();
             nuint size = (nuint)sizeof(mi_heap_t);
-            mi_memid_t mid;
-            mi_heap_t* heap = (mi_heap_t*)MiOs._mi_os_alloc(size, &mid);
+            // v2.3.2 allocates heap metadata from the backing heap. This makes
+            // the regular free path retain the exact allocation provenance.
+            mi_heap_t* heap = (mi_heap_t*)MiAlloc.mi_heap_malloc(bheap, size);
             if (heap == null) return null;
             _mi_heap_init(heap, bheap->tld, 0, true, 0);
             return heap;
@@ -316,8 +374,7 @@ namespace Mimalloc
                 if (prev != null) prev->next = heap->next;
                 else heap->tld->heaps = heap->next;
             }
-            // the heap struct itself came from OS alloc
-            MiOs._mi_os_free(heap, (nuint)sizeof(mi_heap_t), default);
+            MiFree.mi_free(heap);
         }
 
         public static void mi_heap_destroy(mi_heap_t* heap)
@@ -332,7 +389,7 @@ namespace Mimalloc
         // -------------------------------------------------------
         public static void mi_heap_collect(mi_heap_t* heap, bool force)
         {
-            MiHeap.mi_heap_collect_ex(heap, force ? 2 : 0);
+            MiHeap.mi_heap_collect_ex(heap, force ? MiHeap.MI_FORCE : MiHeap.MI_NORMAL);
         }
 
         public static void mi_collect(bool force)

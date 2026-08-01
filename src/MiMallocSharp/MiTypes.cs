@@ -106,9 +106,16 @@ namespace Mimalloc
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct mi_commit_mask_t
     {
-        public nuint mask0; // bits for slices 0..63
-        // On 32-bit a second field would be needed; we always include it for safety
-        public nuint mask1; // currently unused on 64-bit
+        // Maximum v2 layout is eight native words (512 bits on 64-bit).
+        // A 32-bit process uses the first four words (128 bits).
+        public nuint mask0;
+        public nuint mask1;
+        public nuint mask2;
+        public nuint mask3;
+        public nuint mask4;
+        public nuint mask5;
+        public nuint mask6;
+        public nuint mask7;
     }
 
     // -------------------------------------------------------
@@ -118,7 +125,7 @@ namespace Mimalloc
     internal unsafe struct mi_memid_os_info_t
     {
         public void*  @base;
-        public nuint  alignment;
+        public nuint  size;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -164,39 +171,38 @@ namespace Mimalloc
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct mi_segment_t
     {
-        // Constant fields (set on allocation, never change)
-        public mi_memid_t        memid;             // how was this segment allocated?
-        public byte              allow_decommit;    // bool
-        public byte              allow_purge;       // bool
+        // Field order follows mimalloc v2.3.2 include/mimalloc/types.h.
+        public mi_memid_t        memid;
+        public byte              allow_decommit;
+        public byte              allow_purge;
         private ushort           _pad0;
-        public nuint             segment_size;      // total size (usually 4 MiB)
+        public nuint             segment_size;
+        public mi_subproc_t*     subproc;
 
-        // Slice commit tracking
+        public long              purge_expire;
+        public mi_commit_mask_t  purge_mask;
         public mi_commit_mask_t  commit_mask;
-        public mi_commit_mask_t  decommit_mask;
-        public byte              commit_is_delay;   // bool
-        public byte              memid_is_arena;    // bool
-        public byte              memid_os;          // bool
+
+        public mi_segment_t*     next;
+        public byte              was_reclaimed;
+        public byte              dont_free;
+        public byte              free_is_zero;
         private byte             _pad1;
 
-        // Zero-initialized from here
-        public mi_segment_t*     next;
-        public mi_segment_t*     abandoned_next;
+        public nuint             abandoned;
+        public nuint             abandoned_visits;
+        public nuint             used;
+        public nuint             cookie;
+
         public mi_segment_t*     abandoned_os_next;
         public mi_segment_t*     abandoned_os_prev;
-
-        public nuint             abandoned;         // count of abandoned pages
-        public nuint             abandoned_visits;
-        public nuint             used;              // pages in use
-        public nuint             cookie;
-        public nuint             segment_slices;    // number of slices in this segment
-        public nuint             segment_info_slices; // slices used by segment header
+        public nuint             segment_slices;
+        public nuint             segment_info_slices;
 
         public mi_segment_kind_t kind;
         private uint             _pad2;
-        public nuint             thread_id;         // _Atomic(uintptr_t) -- owning thread
-
-        public mi_subproc_t*     subproc;           // owning sub-process
+        public nuint             slice_entries;
+        public nuint             thread_id;
 
         // NOTE: in C, slices[MI_SLICES_PER_SEGMENT+1] follow here.
         // In C# we access them via mi_segment_get_slice() below.
@@ -211,6 +217,7 @@ namespace Mimalloc
         public nuint          abandoned_count;         // _Atomic(size_t)
         public nuint          abandoned_os_list_count; // _Atomic(size_t)
         public mi_lock_t      abandoned_os_lock;
+        public mi_lock_t      abandoned_os_visit_lock;
         public mi_segment_t*  abandoned_os_list;
         public mi_segment_t*  abandoned_os_list_tail;
         public mi_memid_t     memid;
@@ -337,24 +344,15 @@ namespace Mimalloc
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct mi_segments_tld_t
     {
-        // span queues (35 bins, from segment.c/init.c)
-        public fixed byte span_queue_storage[MI.MI_SEGMENT_BIN_MAX * 24]; // 35 * sizeof(mi_segment_span_queue_t)
+        // MI_SEGMENT_BIN_MAX is the highest index, so v2.3.2 has 36 queues.
+        // Reserve the 64-bit queue size; 32-bit access uses its native stride.
+        public fixed byte span_queue_storage[(MI.MI_SEGMENT_BIN_MAX + 1) * 24];
         public nuint   count;              // current segment count
         public nuint   peak_count;
         public nuint   current_size;
         public nuint   peak_size;
-        public mi_stats_t* stats;
-        public mi_os_tld_t* os;
+        public nuint   reclaim_count;
         public mi_subproc_t* subproc;
-    }
-
-    // -------------------------------------------------------
-    // mi_os_tld_t: thread-local OS data
-    // -------------------------------------------------------
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct mi_os_tld_t
-    {
-        public nuint       region_idx;
         public mi_stats_t* stats;
     }
 
@@ -372,7 +370,6 @@ namespace Mimalloc
         public mi_heap_t*        heap_backing;  // backing heap of this thread
         public mi_heap_t*        heaps;         // list of heaps in this thread
         public mi_segments_tld_t segments;
-        public mi_os_tld_t       os;
         public mi_stats_t        stats;
     }
 
@@ -489,6 +486,8 @@ namespace Mimalloc
         mi_option_destroy_on_exit,
         mi_option_arena_reserve,
         mi_option_arena_purge_mult,
+        mi_option_purge_extend_delay,
+        mi_option_abandoned_reclaim_on_free,
         mi_option_disallow_arena_alloc,
         mi_option_retry_on_oom,
         mi_option_visit_abandoned,
@@ -496,6 +495,10 @@ namespace Mimalloc
         mi_option_guarded_max,
         mi_option_guarded_precise,
         mi_option_guarded_sample_rate,
+        mi_option_guarded_sample_seed,
+        mi_option_target_segments_per_thread,
+        mi_option_generic_collect,
+        mi_option_allow_thp,
         _mi_option_last
     }
 

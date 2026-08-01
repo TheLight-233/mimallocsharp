@@ -40,7 +40,7 @@ namespace Mimalloc
         public static void mi_free_generic_mt(mi_page_t* page, mi_segment_t* segment, void* p)
         {
             mi_block_t* block = MiPage._mi_page_ptr_unalign(page, p); // safe: don't check has_aligned flag
-            mi_free_block_mt(page, segment, block);
+            mi_free_block_mt(page, segment, block, p);
         }
 
         public static void _mi_free_generic(mi_segment_t* segment, mi_page_t* page, bool is_local, void* p)
@@ -83,7 +83,7 @@ namespace Mimalloc
             }
         }
 
-        public static void mi_free_block_mt(mi_page_t* page, mi_segment_t* segment, mi_block_t* block)
+        public static void mi_free_block_mt(mi_page_t* page, mi_segment_t* segment, mi_block_t* block, void* p)
         {
             // try to reclaim abandoned segment
             if (MiOptions.mi_option_abandoned_reclaim_on_free() != 0
@@ -93,7 +93,7 @@ namespace Mimalloc
                 mi_heap_t* default_heap = MiInit.mi_prim_get_default_heap();
                 if (default_heap != null && MiSegment._mi_segment_attempt_reclaim(default_heap, segment))
                 {
-                    mi_free(block); // now local
+                    mi_free(p); // now local; preserve an aligned allocation's original pointer
                     return;
                 }
             }

@@ -12,11 +12,6 @@ namespace Mimalloc
     /// </summary>
     internal static unsafe partial class MiSegment
     {
-        // segment_info_slices: how many slices the segment header (including all slice descriptors) occupies
-        // = ceil(sizeof(segment_t) + slices_per_segment * sizeof(page_t), SLICE_SIZE)
-        // On 64-bit: ~1-2 slices. We conservatively use 2 for the fixed overhead.
-        private const nuint MI_SEGMENT_INFO_SLICES = 2;
-
         // -------------------------------------------------------
         // Slice / page helpers
         // -------------------------------------------------------
@@ -42,6 +37,7 @@ namespace Mimalloc
             nuint diff = (nuint)p - (nuint)segment;
             nuint idx  = diff / MI.MI_SEGMENT_SLICE_SIZE;
             if (idx >= segment->segment_slices) return segment_slice_at(segment, 0);
+            if (idx >= segment->slice_entries) idx = segment->slice_entries - 1;
             mi_page_t* slice = segment_slice_at(segment, idx);
             // Walk back using slice_offset to find the span/page head
             if (slice->slice_offset > 0)
@@ -87,25 +83,137 @@ namespace Mimalloc
         // Commit-mask helpers
         // -------------------------------------------------------
         // bits per commit-mask field = bits in nuint (32-bit: 32, 64-bit: 64)
-        private static readonly nuint MI_COMMIT_MASK_BITS = (nuint)MI.MI_BITMAP_FIELD_BITS;
-
         private static void mi_commit_mask_create_empty(mi_commit_mask_t* cm)
-        { cm->mask0 = 0; cm->mask1 = 0; }
+        {
+            nuint* fields = &cm->mask0;
+            for (int i = 0; i < 8; i++) fields[i] = 0;
+        }
 
         private static void mi_commit_mask_create_full(mi_commit_mask_t* cm)
-        { cm->mask0 = MI.MI_NUINT_MAX; cm->mask1 = MI.MI_NUINT_MAX; }
+        {
+            nuint* fields = &cm->mask0;
+            for (int i = 0; i < 8; i++) fields[i] = 0;
+            for (int i = 0; i < MI.MI_COMMIT_MASK_FIELD_COUNT; i++) fields[i] = MI.MI_NUINT_MAX;
+        }
 
         private static bool mi_commit_mask_is_empty(mi_commit_mask_t* cm)
-            => cm->mask0 == 0 && cm->mask1 == 0;
+        {
+            nuint* fields = &cm->mask0;
+            for (int i = 0; i < MI.MI_COMMIT_MASK_FIELD_COUNT; i++)
+                if (fields[i] != 0) return false;
+            return true;
+        }
 
         private static bool mi_commit_mask_is_full(mi_commit_mask_t* cm)
-            => cm->mask0 == MI.MI_NUINT_MAX;
+        {
+            nuint* fields = &cm->mask0;
+            for (int i = 0; i < MI.MI_COMMIT_MASK_FIELD_COUNT; i++)
+                if (fields[i] != MI.MI_NUINT_MAX) return false;
+            return true;
+        }
+
+        private static bool mi_commit_mask_all_set(mi_commit_mask_t* commit, mi_commit_mask_t* cm)
+        {
+            nuint* committed = &commit->mask0;
+            nuint* mask = &cm->mask0;
+            for (int i = 0; i < MI.MI_COMMIT_MASK_FIELD_COUNT; i++)
+                if ((committed[i] & mask[i]) != mask[i]) return false;
+            return true;
+        }
+
+        private static bool mi_commit_mask_any_set(mi_commit_mask_t* commit, mi_commit_mask_t* cm)
+        {
+            nuint* committed = &commit->mask0;
+            nuint* mask = &cm->mask0;
+            for (int i = 0; i < MI.MI_COMMIT_MASK_FIELD_COUNT; i++)
+                if ((committed[i] & mask[i]) != 0) return true;
+            return false;
+        }
+
+        private static void mi_commit_mask_create_intersect(mi_commit_mask_t* left,
+            mi_commit_mask_t* right, mi_commit_mask_t* result)
+        {
+            nuint* l = &left->mask0;
+            nuint* r = &right->mask0;
+            nuint* dst = &result->mask0;
+            for (int i = 0; i < MI.MI_COMMIT_MASK_FIELD_COUNT; i++) dst[i] = l[i] & r[i];
+            for (int i = MI.MI_COMMIT_MASK_FIELD_COUNT; i < 8; i++) dst[i] = 0;
+        }
 
         private static void mi_commit_mask_set(mi_commit_mask_t* res, mi_commit_mask_t* cm)
-        { res->mask0 |= cm->mask0; res->mask1 |= cm->mask1; }
+        {
+            nuint* dst = &res->mask0;
+            nuint* src = &cm->mask0;
+            for (int i = 0; i < MI.MI_COMMIT_MASK_FIELD_COUNT; i++) dst[i] |= src[i];
+        }
 
         private static void mi_commit_mask_clear(mi_commit_mask_t* res, mi_commit_mask_t* cm)
-        { res->mask0 &= ~cm->mask0; res->mask1 &= ~cm->mask1; }
+        {
+            nuint* dst = &res->mask0;
+            nuint* src = &cm->mask0;
+            for (int i = 0; i < MI.MI_COMMIT_MASK_FIELD_COUNT; i++) dst[i] &= ~src[i];
+        }
+
+        private static void mi_commit_mask_create(nuint bitIndex, nuint bitCount, mi_commit_mask_t* cm)
+        {
+            mi_commit_mask_create_empty(cm);
+            if (bitCount == 0) return;
+            if (bitIndex == 0 && bitCount == (nuint)MI.MI_COMMIT_MASK_BITS)
+            {
+                mi_commit_mask_create_full(cm);
+                return;
+            }
+
+            nuint* fields = &cm->mask0;
+            nuint fieldBits = (nuint)MI.MI_BITMAP_FIELD_BITS;
+            nuint field = bitIndex / fieldBits;
+            nuint offset = bitIndex % fieldBits;
+            while (bitCount > 0 && field < (nuint)MI.MI_COMMIT_MASK_FIELD_COUNT)
+            {
+                nuint available = fieldBits - offset;
+                nuint count = bitCount < available ? bitCount : available;
+                nuint bits = count == fieldBits
+                    ? MI.MI_NUINT_MAX
+                    : (((nuint)1 << (int)count) - 1) << (int)offset;
+                fields[field] = bits;
+                bitCount -= count;
+                offset = 0;
+                field++;
+            }
+        }
+
+        private static nuint mi_commit_mask_committed_size(mi_commit_mask_t* cm, nuint total)
+        {
+            nuint count = 0;
+            nuint* fields = &cm->mask0;
+            for (int i = 0; i < MI.MI_COMMIT_MASK_FIELD_COUNT; i++)
+            {
+                nuint mask = fields[i];
+                while (mask != 0)
+                {
+                    count += mask & 1;
+                    mask >>= 1;
+                }
+            }
+            return (total / (nuint)MI.MI_COMMIT_MASK_BITS) * count;
+        }
+
+        private static bool mi_commit_mask_bit_is_set(mi_commit_mask_t* cm, nuint bit)
+        {
+            nuint fieldBits = (nuint)MI.MI_BITMAP_FIELD_BITS;
+            nuint* fields = &cm->mask0;
+            return (fields[bit / fieldBits] & ((nuint)1 << (int)(bit % fieldBits))) != 0;
+        }
+
+        private static nuint mi_commit_mask_next_run(mi_commit_mask_t* cm, ref nuint index, out nuint start)
+        {
+            nuint limit = (nuint)MI.MI_COMMIT_MASK_BITS;
+            while (index < limit && !mi_commit_mask_bit_is_set(cm, index)) index++;
+            start = index;
+            if (index >= limit) return 0;
+            while (index < limit && mi_commit_mask_bit_is_set(cm, index)) index++;
+            return index - start;
+        }
 
         // -------------------------------------------------------
         // Span-queue helpers (free-slice doubly-linked list)
@@ -120,7 +228,7 @@ namespace Mimalloc
         private static nuint mi_slice_bin(nuint slice_count)
         {
             if (slice_count <= 1) return slice_count;
-            if (slice_count > MI.MI_SLICES_PER_SEGMENT) return (nuint)MI.MI_SEGMENT_BIN_MAX;
+            if (slice_count > (nuint)MI.MI_SLICES_PER_SEGMENT) return (nuint)MI.MI_SEGMENT_BIN_MAX;
             nuint sc = slice_count - 1;
             int s = MI.MI_SIZE_BITS - 1 - MiLibc.mi_clz(sc);
             if (s <= 2) return sc + 1;
@@ -157,7 +265,11 @@ namespace Mimalloc
         private static nuint mi_segment_calculate_slices(nuint required, out nuint info_slices)
         {
             nuint page_size = MiOs._mi_os_page_size();
-            nuint isize = MiLibc._mi_align_up((nuint)sizeof(mi_segment_t), page_size);
+            // In C the fixed slice descriptor array is part of mi_segment_t.
+            // This translation stores it immediately after the fixed header,
+            // so include it explicitly in the metadata size calculation.
+            nuint descriptorSize = (nuint)(MI.MI_SLICES_PER_SEGMENT + 1) * (nuint)sizeof(mi_page_t);
+            nuint isize = MiLibc._mi_align_up((nuint)sizeof(mi_segment_t) + descriptorSize, page_size);
             isize = MiLibc._mi_align_up(isize, MI.MI_SEGMENT_SLICE_SIZE);
             info_slices = isize / MI.MI_SEGMENT_SLICE_SIZE;
             nuint segment_size = required == 0
@@ -166,47 +278,231 @@ namespace Mimalloc
             return segment_size / MI.MI_SEGMENT_SLICE_SIZE;
         }
 
+        private static void mi_segment_commit_mask(mi_segment_t* segment, bool conservative,
+            byte* p, nuint size, out byte* start, out nuint fullSize, mi_commit_mask_t* cm)
+        {
+            start = p;
+            fullSize = 0;
+            mi_commit_mask_create_empty(cm);
+            if (size == 0 || segment->kind == mi_segment_kind_t.MI_SEGMENT_HUGE) return;
+
+            nuint segmentSize = segment->segment_size;
+            nuint segmentAddress = (nuint)segment;
+            nuint address = (nuint)p;
+            if (address < segmentAddress || address >= segmentAddress + segmentSize) return;
+            nuint requestedStart = address - segmentAddress;
+            if (size > segmentSize - requestedStart) return;
+
+            nuint rangeStart = conservative
+                ? MiLibc._mi_align_up(requestedStart, MI.MI_COMMIT_SIZE)
+                : MiLibc._mi_align_down(requestedStart, MI.MI_MINIMAL_COMMIT_SIZE);
+            nuint requestedEnd = requestedStart + size;
+            nuint rangeEnd = conservative
+                ? MiLibc._mi_align_down(requestedEnd, MI.MI_COMMIT_SIZE)
+                : MiLibc._mi_align_up(requestedEnd, MI.MI_MINIMAL_COMMIT_SIZE);
+            nuint infoSize = segment->segment_info_slices * MI.MI_SEGMENT_SLICE_SIZE;
+            if (requestedStart >= infoSize && rangeStart < infoSize) rangeStart = infoSize;
+            if (rangeEnd > segmentSize) rangeEnd = segmentSize;
+            if (rangeEnd <= rangeStart) return;
+
+            start = (byte*)segment + rangeStart;
+            fullSize = rangeEnd - rangeStart;
+            nuint bitIndex = rangeStart / MI.MI_COMMIT_SIZE;
+            nuint bitCount = fullSize / MI.MI_COMMIT_SIZE;
+            if (bitIndex + bitCount > (nuint)MI.MI_COMMIT_MASK_BITS)
+            {
+                fullSize = 0;
+                mi_commit_mask_create_empty(cm);
+                return;
+            }
+            mi_commit_mask_create(bitIndex, bitCount, cm);
+        }
+
+        private static bool mi_segment_commit(mi_segment_t* segment, byte* p, nuint size)
+        {
+            mi_commit_mask_t mask;
+            mi_segment_commit_mask(segment, false, p, size, out byte* start, out nuint fullSize, &mask);
+            if (fullSize == 0 || mi_commit_mask_is_empty(&mask)) return true;
+
+            if (!mi_commit_mask_all_set(&segment->commit_mask, &mask))
+            {
+                mi_commit_mask_t overlap;
+                mi_commit_mask_create_intersect(&segment->commit_mask, &mask, &overlap);
+                if (!MiOs._mi_os_commit(start, fullSize, null)) return false;
+                nuint overlapSize = mi_commit_mask_committed_size(&overlap, segment->segment_size);
+                if (overlapSize != 0)
+                {
+                    fixed (mi_stats_t* stats = &MiStats._mi_stats_main)
+                        MiStats._mi_stat_decrease(&stats->committed, overlapSize);
+                }
+                mi_commit_mask_set(&segment->commit_mask, &mask);
+            }
+
+            if (mi_commit_mask_any_set(&segment->purge_mask, &mask))
+                segment->purge_expire = mi_clock_add(MiPlatform.ClockNowMilliseconds(),
+                    MiOptions.mi_option_get(mi_option_t.mi_option_purge_delay));
+            mi_commit_mask_clear(&segment->purge_mask, &mask);
+            return true;
+        }
+
+        private static bool mi_segment_ensure_committed(mi_segment_t* segment, byte* p, nuint size)
+        {
+            if (mi_commit_mask_is_full(&segment->commit_mask) &&
+                mi_commit_mask_is_empty(&segment->purge_mask)) return true;
+            if (segment->kind == mi_segment_kind_t.MI_SEGMENT_HUGE) return true;
+            return mi_segment_commit(segment, p, size);
+        }
+
+        private static bool mi_segment_purge(mi_segment_t* segment, byte* p, nuint size)
+        {
+            if (segment->allow_purge == 0) return true;
+            mi_commit_mask_t mask;
+            mi_segment_commit_mask(segment, true, p, size, out byte* start, out nuint fullSize, &mask);
+            if (fullSize == 0 || mi_commit_mask_is_empty(&mask)) return true;
+
+            if (mi_commit_mask_any_set(&segment->commit_mask, &mask))
+            {
+                mi_commit_mask_t committed;
+                mi_commit_mask_create_intersect(&segment->commit_mask, &mask, &committed);
+                bool decommitted = MiOs._mi_os_purge(start, fullSize);
+                if (decommitted)
+                {
+                    nuint committedSize = mi_commit_mask_committed_size(&committed, segment->segment_size);
+                    if (committedSize < fullSize)
+                    {
+                        fixed (mi_stats_t* stats = &MiStats._mi_stats_main)
+                            MiStats._mi_stat_increase(&stats->committed, fullSize - committedSize);
+                    }
+                    mi_commit_mask_clear(&segment->commit_mask, &mask);
+                }
+            }
+            mi_commit_mask_clear(&segment->purge_mask, &mask);
+            return true;
+        }
+
+        private static long mi_clock_add(long now, long delay)
+        {
+            if (delay <= 0) return now;
+            return now > long.MaxValue - delay ? long.MaxValue : now + delay;
+        }
+
+        private static void mi_segment_schedule_purge(mi_segment_t* segment, byte* p, nuint size)
+        {
+            if (segment->allow_purge == 0) return;
+            long delay = MiOptions.mi_option_get(mi_option_t.mi_option_purge_delay);
+            if (delay < 0) return;
+            if (delay == 0)
+            {
+                mi_segment_purge(segment, p, size);
+                return;
+            }
+
+            mi_commit_mask_t mask;
+            mi_segment_commit_mask(segment, true, p, size, out _, out nuint fullSize, &mask);
+            if (fullSize == 0 || mi_commit_mask_is_empty(&mask)) return;
+            mi_commit_mask_t committed;
+            mi_commit_mask_create_intersect(&segment->commit_mask, &mask, &committed);
+            mi_commit_mask_set(&segment->purge_mask, &committed);
+
+            long now = MiPlatform.ClockNowMilliseconds();
+            if (segment->purge_expire == 0)
+                segment->purge_expire = mi_clock_add(now, delay);
+            else if (segment->purge_expire <= now)
+            {
+                long extend = MiOptions.mi_option_purge_extend_delay();
+                if (mi_clock_add(segment->purge_expire, extend) <= now)
+                    mi_segment_try_purge(segment, true);
+                else
+                    segment->purge_expire = mi_clock_add(now, extend);
+            }
+            else
+            {
+                segment->purge_expire = mi_clock_add(segment->purge_expire,
+                    MiOptions.mi_option_purge_extend_delay());
+            }
+        }
+
+        private static void mi_segment_try_purge(mi_segment_t* segment, bool force)
+        {
+            if (segment->allow_purge == 0 || segment->purge_expire == 0 ||
+                mi_commit_mask_is_empty(&segment->purge_mask)) return;
+            if (!force && MiPlatform.ClockNowMilliseconds() < segment->purge_expire) return;
+
+            mi_commit_mask_t mask = segment->purge_mask;
+            segment->purge_expire = 0;
+            mi_commit_mask_create_empty(&segment->purge_mask);
+            nuint index = 0;
+            while (index < (nuint)MI.MI_COMMIT_MASK_BITS)
+            {
+                nuint count = mi_commit_mask_next_run(&mask, ref index, out nuint runStart);
+                if (count == 0) break;
+                mi_segment_purge(segment,
+                    (byte*)segment + runStart * MI.MI_COMMIT_SIZE,
+                    count * MI.MI_COMMIT_SIZE);
+            }
+        }
+
         // -------------------------------------------------------
         // Segment allocation from OS
         // -------------------------------------------------------
         private static mi_segment_t* mi_segment_os_alloc(nuint slice_count, nuint* info_slices_out,
-            bool eager_commit, mi_segments_tld_t* tld)
+            bool eager_commit, mi_segments_tld_t* tld, nuint alignment = 0, nuint alignOffset = 0)
         {
             nuint info_slices;
             mi_segment_calculate_slices(0, out info_slices); // full segment
             nuint segment_size = slice_count * MI.MI_SEGMENT_SLICE_SIZE;
 
-            // Try to reuse a cached segment first (avoids re-allocating memory)
-            mi_segment_t* cached = TryGetCached(segment_size);
+            bool commit = eager_commit || !MiPlatform.SupportsVirtualMemory;
             void* p;
             mi_memid_t memid;
-            if (cached != null)
+            // v2.3.2 no longer has the old global segment cache. Reusing a raw
+            // segment here also retained stale slice descriptors across thread
+            // lifetimes. Allocate a fresh mapping and let arenas provide reuse
+            // once their translation is complete.
+            if (alignment > MI.MI_SEGMENT_ALIGN)
+                p = MiOs._mi_os_alloc_aligned_at_offset(segment_size, alignment, alignOffset,
+                    commit, false, &memid);
+            else
+                p = MiOs._mi_os_alloc_aligned(segment_size, MI.MI_SEGMENT_ALIGN,
+                    commit, false, &memid);
+            if (p == null) return null;
+
+            mi_commit_mask_t commitMask;
+            if (commit)
             {
-                p = cached;
-                memid = cached->memid;
-                // Zero out the segment header (preserve the native allocation info)
-                MiLibc.mi_memzero(p, (nuint)sizeof(mi_segment_t));
+                mi_commit_mask_create_full(&commitMask);
             }
             else
             {
-                p = MiOs._mi_os_alloc_aligned(segment_size, MI.MI_SEGMENT_ALIGN, eager_commit, false, &memid);
-                if (p == null) return null;
+                nuint commitNeeded = MiLibc._mi_divide_up(
+                    info_slices * MI.MI_SEGMENT_SLICE_SIZE, MI.MI_COMMIT_SIZE);
+                mi_commit_mask_create(0, commitNeeded, &commitMask);
+                if (!MiOs._mi_os_commit(p, commitNeeded * MI.MI_COMMIT_SIZE, null))
+                {
+                    MiOs._mi_os_free_ex(p, segment_size, 0, memid);
+                    return null;
+                }
             }
 
             mi_segment_t* segment = (mi_segment_t*)p;
             segment->memid           = memid;
-            segment->allow_decommit  = 1;
-            segment->allow_purge     = 1;
+            segment->allow_decommit  = (byte)(MiPlatform.SupportsVirtualMemory && memid.is_pinned == 0 ? 1 : 0);
+            segment->allow_purge     = (byte)(segment->allow_decommit != 0 &&
+                MiOptions.mi_option_get(mi_option_t.mi_option_purge_delay) >= 0 ? 1 : 0);
             segment->segment_size    = segment_size;
+            segment->subproc         = tld->subproc;
             segment->segment_slices  = slice_count;
             segment->segment_info_slices = info_slices;
             segment->kind            = mi_segment_kind_t.MI_SEGMENT_NORMAL;
+            segment->slice_entries   = slice_count > (nuint)MI.MI_SLICES_PER_SEGMENT
+                ? (nuint)MI.MI_SLICES_PER_SEGMENT : slice_count;
+            segment->purge_expire    = 0;
+            segment->free_is_zero    = memid.initially_zero;
             segment->cookie          = MiOs._mi_ptr_cookie(segment);
             MiAtomic.store_release(&segment->thread_id, MiPlatform.CurrentThreadId());
 
-            // Initialize commit mask as fully committed (our AlignedAlloc always commits)
-            mi_commit_mask_create_full(&segment->commit_mask);
-            mi_commit_mask_create_empty(&segment->decommit_mask);
+            segment->commit_mask = commitMask;
+            mi_commit_mask_create_empty(&segment->purge_mask);
 
             // Track stats
             fixed (mi_stats_t* _ss = &MiStats._mi_stats_main) { MiStats._mi_stat_increase(&_ss->segments, 1); }
@@ -244,6 +540,9 @@ namespace Mimalloc
                     {
                         mi_span_queue_delete(sq, slice);
                     }
+                    // Queue deletion uses block_size=1 as a transient marker;
+                    // abandoned free spans must remain marked free.
+                    slice->block_size = 0;
                     i += (nuint)slice->slice_count;
                 }
                 else if (slice->slice_count > 0)
@@ -258,62 +557,12 @@ namespace Mimalloc
         }
 
         // -------------------------------------------------------
-        // Segment cache: keep freed segments alive for reuse
-        // This avoids dangling span-queue pointers after free.
-        // -------------------------------------------------------
-        private const int SEGMENT_CACHE_MAX = 64;  // Large enough to prevent actual segment frees during typical usage
-        // Per-TLD segment cache stored in the segments_tld's unused bytes.
-        // We use a simple fixed-size ring buffer referenced via a thread-local list.
-        [System.Runtime.InteropServices.StructLayout(
-            System.Runtime.InteropServices.LayoutKind.Sequential)]
-        private struct SegmentCacheEntry { public mi_segment_t* segment; public nuint size; }
-
-        // Global simple cache: store up to SEGMENT_CACHE_MAX freed segments
-        private static volatile int _cache_count = 0;
-        private static readonly mi_segment_t*[] _cache = new mi_segment_t*[64];
-        private static readonly nuint[] _cache_size = new nuint[64];
-        private static readonly object _cache_lock = new object();
-
-        private static mi_segment_t* TryGetCached(nuint needed_size)
-        {
-            lock (_cache_lock)
-            {
-                for (int i = 0; i < _cache_count; i++)
-                {
-                    if (_cache[i] != null && _cache_size[i] >= needed_size)
-                    {
-                        mi_segment_t* seg = _cache[i];
-                        // Shift array
-                        _cache[i] = _cache[_cache_count - 1];
-                        _cache_size[i] = _cache_size[_cache_count - 1];
-                        _cache[--_cache_count] = null;
-                        return seg;
-                    }
-                }
-            }
-            return null;
-        }
-
-        private static bool TryAddToCache(mi_segment_t* segment, nuint size)
-        {
-            lock (_cache_lock)
-            {
-                if (_cache_count < SEGMENT_CACHE_MAX)
-                {
-                    _cache[_cache_count]      = segment;
-                    _cache_size[_cache_count] = size;
-                    _cache_count++;
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        // -------------------------------------------------------
         // Segment free
         // -------------------------------------------------------
         public static void mi_segment_os_free(mi_segment_t* segment, mi_segments_tld_t* tld)
         {
+            nuint committedSize = mi_commit_mask_committed_size(
+                &segment->commit_mask, segment->segment_size);
             MiAtomic.store_release(&segment->thread_id, 0);
             MiSegmentMap._mi_segment_map_freed_at(segment);
             nuint segment_size = segment->segment_size;
@@ -321,13 +570,13 @@ namespace Mimalloc
                 MiStats._mi_stat_decrease(&s->segments, 1);
             tld->count--;
             tld->current_size -= segment_size;
-
-            // Try to cache the segment for reuse to avoid dangling span-queue pointers
-            if (!TryAddToCache(segment, segment_size))
+            if (segment->was_reclaimed != 0)
             {
-                // Cache full: actually free
-                MiOs._mi_os_free(segment, segment_size, segment->memid);
+                if (tld->reclaim_count > 0) tld->reclaim_count--;
+                segment->was_reclaimed = 0;
             }
+
+            MiOs._mi_os_free_ex(segment, segment_size, committedSize, segment->memid);
         }
 
         // -------------------------------------------------------
@@ -354,6 +603,12 @@ namespace Mimalloc
                     si->prev         = null;
                 }
             }
+            if (allow_purge)
+            {
+                mi_segment_schedule_purge(segment,
+                    (byte*)segment + slice_index * MI.MI_SEGMENT_SLICE_SIZE,
+                    slice_count * MI.MI_SEGMENT_SLICE_SIZE);
+            }
             bool huge_or_abandoned = segment->kind == mi_segment_kind_t.MI_SEGMENT_HUGE
                                   || MiAtomic.load_relaxed(&segment->thread_id) == 0;
             if (!huge_or_abandoned)
@@ -369,6 +624,10 @@ namespace Mimalloc
 
         private static mi_page_t* mi_segment_span_allocate(mi_segment_t* segment, nuint slice_index, nuint slice_count)
         {
+            byte* pageStart = (byte*)segment + slice_index * MI.MI_SEGMENT_SLICE_SIZE;
+            if (!mi_segment_ensure_committed(segment, pageStart,
+                slice_count * MI.MI_SEGMENT_SLICE_SIZE)) return null;
+
             mi_page_t* slice = segment_slice_at(segment, slice_index);
             slice->slice_offset = 0;
             slice->slice_count  = (uint)slice_count;
@@ -378,6 +637,8 @@ namespace Mimalloc
             // set back-pointers for first few slices
             nuint extra = slice_count - 1;
             if (extra > 8) extra = 8; // MI_MAX_SLICE_OFFSET_COUNT
+            if (slice_index + extra >= segment->slice_entries)
+                extra = segment->slice_entries - slice_index - 1;
             for (nuint i = 1; i <= extra; i++)
             {
                 mi_page_t* sn = slice + (nint)i;
@@ -388,22 +649,23 @@ namespace Mimalloc
             // last slice back-pointer
             if (slice_count > 1)
             {
-                mi_page_t* last = slice + (nint)(slice_count - 1);
+                nuint lastIndex = slice_index + slice_count - 1;
+                if (lastIndex >= segment->slice_entries) lastIndex = segment->slice_entries - 1;
+                mi_page_t* last = segment_slice_at(segment, lastIndex);
                 last->slice_offset = (uint)((nuint)sizeof(mi_page_t) * (slice_count - 1));
+                if (lastIndex != slice_index + slice_count - 1)
+                    last->slice_offset = (uint)((nuint)sizeof(mi_page_t) * (lastIndex - slice_index));
                 last->slice_count  = 0;
                 last->block_size   = 1;
             }
 
             mi_page_t* page = slice;
             page->is_committed = true;
-            page->is_zero_init = memid_initially_zero(segment);
+            page->is_zero_init = segment->free_is_zero != 0;
             page->is_huge      = segment->kind == mi_segment_kind_t.MI_SEGMENT_HUGE;
             segment->used++;
             return page;
         }
-
-        private static bool memid_initially_zero(mi_segment_t* seg)
-            => seg->memid.initially_zero != 0;
 
         private static void mi_segment_slice_split(mi_segment_t* segment, mi_page_t* slice, nuint slice_count, mi_segments_tld_t* tld)
         {
@@ -457,7 +719,13 @@ namespace Mimalloc
                         nuint slice_idx = (nuint)((byte*)slice - (byte*)segment_slices(segment)) / (nuint)sizeof(mi_page_t);
                         // split remainder
                         mi_segment_slice_split(segment, slice, slice_count, tld);
-                        return mi_segment_span_allocate(segment, slice_idx, slice_count);
+                        mi_page_t* page = mi_segment_span_allocate(segment, slice_idx, slice_count);
+                        if (page == null)
+                        {
+                            mi_segment_span_free_coalesce(slice, tld);
+                            return null;
+                        }
+                        return page;
                     }
                     slice = slice_next;
                 }
@@ -470,9 +738,13 @@ namespace Mimalloc
         // -------------------------------------------------------
         private static mi_page_t* mi_segment_alloc(nuint slice_count, nuint page_alignment, mi_segments_tld_t* tld)
         {
-            bool eager_commit = MiOptions.mi_option_is_enabled(mi_option_t.mi_option_eager_commit);
+            long eagerDelay = MiOptions.mi_option_get(mi_option_t.mi_option_eager_commit_delay);
+            bool eagerDelayed = MiInit.mi_current_thread_count() > 1 && eagerDelay > 0 &&
+                tld->peak_count < (nuint)eagerDelay;
+            bool eager_commit = !eagerDelayed &&
+                MiOptions.mi_option_is_enabled(mi_option_t.mi_option_eager_commit);
             nuint info_slices;
-            mi_segment_t* segment = mi_segment_os_alloc(MI.MI_SLICES_PER_SEGMENT, &info_slices, eager_commit, tld);
+            mi_segment_t* segment = mi_segment_os_alloc((nuint)MI.MI_SLICES_PER_SEGMENT, &info_slices, eager_commit, tld);
             if (segment == null) return null;
 
             // set up the info-slices as used
@@ -487,7 +759,7 @@ namespace Mimalloc
             }
 
             // add the rest as one big free span
-            nuint free_count = MI.MI_SLICES_PER_SEGMENT - info_slices;
+            nuint free_count = (nuint)MI.MI_SLICES_PER_SEGMENT - info_slices;
             mi_segment_span_free(segment, info_slices, free_count, false, tld);
 
             // Find the freshly-added free span by searching upward from target bin.
@@ -502,22 +774,30 @@ namespace Mimalloc
         public static mi_page_t* _mi_segment_page_alloc(mi_heap_t* heap, nuint block_size, nuint page_alignment, mi_segments_tld_t* tld)
         {
             nuint slice_count;
-            if (block_size <= MI.MI_SMALL_SIZE_MAX || block_size <= MI.MI_SEGMENT_SLICE_SIZE)
-                slice_count = 1;
-            else if (block_size <= (nuint)(8 * MI.MI_SEGMENT_SLICE_SIZE))
-                slice_count = MiLibc._mi_divide_up(block_size, MI.MI_SEGMENT_SLICE_SIZE);
-            else // large / huge
-                slice_count = MiLibc._mi_divide_up(block_size, MI.MI_SEGMENT_SLICE_SIZE);
-
-            if (slice_count > MI.MI_SLICES_PER_SEGMENT)
+            if (page_alignment > MI.MI_BLOCK_ALIGNMENT_MAX || block_size > MI.MI_LARGE_OBJ_SIZE_MAX)
             {
-                // huge allocation: dedicated segment
                 return mi_segment_huge_page_alloc(block_size, page_alignment, tld);
             }
+            if (block_size <= MI.MI_SMALL_OBJ_SIZE_MAX)
+                slice_count = 1;
+            else if (block_size <= MI.MI_MEDIUM_OBJ_SIZE_MAX)
+                slice_count = 8;
+            else
+                slice_count = MiLibc._mi_divide_up(block_size, MI.MI_SEGMENT_SLICE_SIZE);
 
             int arena_id = heap != null ? heap->arena_id : 0;
             mi_page_t* page_found = mi_segments_page_find_and_allocate(slice_count, arena_id, tld);
             if (page_found != null) return page_found;
+
+            if (heap != null && mi_segment_try_reclaim_os(heap, block_size, tld,
+                out bool rightPageReclaimed))
+            {
+                page_found = mi_segments_page_find_and_allocate(slice_count, arena_id, tld);
+                if (page_found != null) return page_found;
+                // Signal the page layer to retry its queue when reclaim made a
+                // matching partially free page available.
+                if (rightPageReclaimed) return null;
+            }
 
             // no free span found: allocate a new segment
             return mi_segment_alloc(slice_count, page_alignment, tld);
@@ -527,12 +807,22 @@ namespace Mimalloc
         private static mi_page_t* mi_segment_huge_page_alloc(nuint block_size, nuint page_alignment, mi_segments_tld_t* tld)
         {
             // size for segment = block_size + segment header, rounded up
-            nuint info_slices = MI_SEGMENT_INFO_SLICES;
-            nuint extra = MiLibc._mi_align_up(block_size, MI.MI_SEGMENT_SLICE_SIZE);
-            nuint total_slices = info_slices + extra / MI.MI_SEGMENT_SLICE_SIZE + 1;
+            nuint info_slices;
+            nuint total_slices = mi_segment_calculate_slices(block_size, out info_slices);
 
-            bool eager_commit = MiOptions.mi_option_is_enabled(mi_option_t.mi_option_eager_commit);
-            mi_segment_t* segment = mi_segment_os_alloc(total_slices, null, eager_commit, tld);
+            nuint alignment = MI.MI_SEGMENT_ALIGN;
+            nuint alignOffset = 0;
+            if (page_alignment > MI.MI_SEGMENT_ALIGN)
+            {
+                alignment = page_alignment;
+                nuint infoSize = info_slices * MI.MI_SEGMENT_SLICE_SIZE;
+                alignOffset = MiLibc._mi_align_up(infoSize, MI.MI_SEGMENT_ALIGN);
+                nuint extra = alignOffset - infoSize;
+                total_slices = mi_segment_calculate_slices(block_size + extra, out info_slices);
+            }
+
+            mi_segment_t* segment = mi_segment_os_alloc(total_slices, null, true, tld,
+                alignment, alignOffset);
             if (segment == null) return null;
 
             segment->kind = mi_segment_kind_t.MI_SEGMENT_HUGE;
@@ -549,19 +839,29 @@ namespace Mimalloc
         // -------------------------------------------------------
         // Page free within segment
         // -------------------------------------------------------
-        public static void _mi_segment_page_free(mi_page_t* page, bool force, mi_segments_tld_t* tld)
+        private static void mi_segment_page_clear(mi_page_t* page, mi_segments_tld_t* tld)
         {
             mi_segment_t* segment = _mi_page_segment(page);
             segment->used--;
 
+            fixed (mi_stats_t* stats = &MiStats._mi_stats_main)
+                MiStats._mi_stat_decrease(&stats->pages, 1);
+
             nuint slice_count = page->slice_count;
-            nuint slice_idx   = (nuint)((byte*)page - (byte*)segment_slices(segment)) / (nuint)sizeof(mi_page_t);
             // clear page
             page->block_size   = 0;
             page->slice_count  = (uint)slice_count;
+            page->is_zero_init = false;
 
             // coalesce with neighbors and add back to free list
             mi_segment_span_free_coalesce(page, tld);
+            segment->free_is_zero = 0;
+        }
+
+        public static void _mi_segment_page_free(mi_page_t* page, bool force, mi_segments_tld_t* tld)
+        {
+            mi_segment_t* segment = _mi_page_segment(page);
+            mi_segment_page_clear(page, tld);
 
             // free segment if empty
             if (segment->used == 0)
@@ -570,6 +870,14 @@ namespace Mimalloc
                 // to prevent dangling pointers in span queue traversal.
                 mi_segment_remove_from_span_queues(segment, tld);
                 mi_segment_os_free(segment, tld);
+            }
+            else if (segment->used == segment->abandoned)
+            {
+                mi_segment_abandon(segment, tld);
+            }
+            else
+            {
+                mi_segment_try_purge(segment, false);
             }
         }
 
@@ -625,27 +933,10 @@ namespace Mimalloc
         {
             mi_segment_t* segment = _mi_page_segment(page);
             segment->abandoned++;
-            MiAtomic.store_release(&segment->thread_id, 0);
-            fixed (mi_stats_t* _ss = &MiStats._mi_stats_main) { MiStats._mi_stat_increase(&_ss->segments_abandoned, 1); }
-            // simplified: just decrement used count and try to free if empty
+            fixed (mi_stats_t* stats = &MiStats._mi_stats_main)
+                MiStats._mi_stat_increase(&stats->pages_abandoned, 1);
             if (segment->used == segment->abandoned)
-            {
-                // all remaining pages abandoned; check if we should free
-            }
-        }
-
-        // -------------------------------------------------------
-        // Reclaim an abandoned segment
-        // -------------------------------------------------------
-        public static bool _mi_segment_attempt_reclaim(mi_heap_t* heap, mi_segment_t* segment)
-        {
-            if (MiAtomic.load_relaxed(&segment->thread_id) != 0) return false;
-            nuint tid = MiPlatform.CurrentThreadId();
-            nuint expected = 0;
-            if (!MiAtomic.cas_strong_acq_rel(&segment->thread_id, ref expected, tid)) return false;
-            // successfully reclaimed
-            segment->abandoned = 0;
-            return true;
+                mi_segment_abandon(segment, tld);
         }
 
         // -------------------------------------------------------
@@ -653,7 +944,7 @@ namespace Mimalloc
         // -------------------------------------------------------
         public static void _mi_segment_collect(mi_segment_t* segment, bool force)
         {
-            // no-op in our simplified implementation (no delayed purge)
+            mi_segment_try_purge(segment, force);
         }
     }
 }

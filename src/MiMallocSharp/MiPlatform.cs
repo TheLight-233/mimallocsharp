@@ -40,6 +40,11 @@ namespace Mimalloc
 
         // --- Windows kernel32 --------------------------------------------
         [DllImport("kernel32", SetLastError = true)]
+        private static extern void* VirtualAlloc(
+            void* lpAddress, nuint dwSize,
+            uint flAllocationType, uint flProtect);
+
+        [DllImport("kernel32", SetLastError = true)]
         private static extern bool VirtualProtect(
             void* lpAddress, nuint dwSize,
             uint  flNewProtect, out uint lpflOldProtect);
@@ -68,7 +73,10 @@ namespace Mimalloc
 
         private const uint PAGE_NOACCESS  = 0x01;
         private const uint PAGE_READWRITE = 0x04;
+        private const uint MEM_COMMIT     = 0x1000;
+        private const uint MEM_RESERVE    = 0x2000;
         private const uint MEM_DECOMMIT   = 0x4000;
+        private const uint MEM_RELEASE    = 0x8000;
 
         // --- Unix libc ---------------------------------------------------
         // "libc" resolves to libc.so.6 on Linux and libSystem.dylib on macOS
@@ -79,11 +87,21 @@ namespace Mimalloc
         [DllImport("libc", SetLastError = true)]
         private static extern int madvise(void* addr, nuint length, int advice);
 
+        [DllImport("libc", SetLastError = true)]
+        private static extern void* mmap(void* addr, nuint length, int prot, int flags, int fd, nint offset);
+
+        [DllImport("libc", SetLastError = true)]
+        private static extern int munmap(void* addr, nuint length);
+
         private const int PROT_NONE     = 0x00;
         private const int PROT_READ     = 0x01;
         private const int PROT_WRITE    = 0x02;
         private const int MADV_DONTNEED = 4;
-        private const int MADV_FREE     = 8; // Linux ≥ 4.5; macOS also supports it
+
+        internal static bool SupportsVirtualMemory => _isWindows || _isLinux || _isMacOS;
+
+        private static int MapAnonymous => _isLinux ? 0x20 : 0x1000;
+        private static int MadviseFree => _isMacOS ? 5 : 8;
 
         // ===================================================================
         // Aligned allocation
@@ -176,11 +194,106 @@ namespace Mimalloc
         }
 
         // ===================================================================
+        // OS virtual memory. Unlike NativeMemory.AlignedAlloc, these mappings
+        // support reserve/commit/decommit and can therefore implement the v2
+        // segment contract without calling VirtualFree on CRT heap memory.
+        // ===================================================================
+
+        public static void* OsAllocAligned(nuint size, nuint alignment, bool commit,
+            out void* allocationBase, out nuint allocationSize, out bool isZero)
+            => OsAllocAlignedAtOffset(size, alignment, 0, commit,
+                out allocationBase, out allocationSize, out isZero);
+
+        public static void* OsAllocAlignedAtOffset(nuint size, nuint alignment, nuint offset,
+            bool commit, out void* allocationBase, out nuint allocationSize, out bool isZero)
+        {
+            allocationBase = null;
+            allocationSize = 0;
+            isZero = false;
+            if (size == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) return null;
+
+            nuint pageSize = GetPageSize();
+            if (alignment < pageSize) alignment = pageSize;
+            nuint total;
+            try
+            {
+                nuint naturalAlignment = GetAllocGranularity();
+                nuint extra = offset == 0 && alignment <= naturalAlignment ? 0 : alignment - 1;
+                total = checked(size + extra);
+                total = (total + pageSize - 1) & ~(pageSize - 1);
+            }
+            catch (OverflowException)
+            {
+                return null;
+            }
+
+            void* raw;
+            if (_isWindows)
+            {
+                raw = VirtualAlloc(null, total, MEM_RESERVE, PAGE_NOACCESS);
+            }
+            else if (_isLinux || _isMacOS)
+            {
+                raw = mmap(null, total, PROT_NONE, 0x02 | MapAnonymous, -1, 0);
+                if ((nint)raw == -1) raw = null;
+            }
+            else
+            {
+                if (!commit) return null;
+                raw = AlignedAlloc(size, alignment);
+                total = size;
+            }
+
+            if (raw == null) return null;
+            nuint aligned = (((nuint)raw + offset + alignment - 1) & ~(alignment - 1)) - offset;
+            if (_isLinux || _isMacOS)
+            {
+                nuint prefix = aligned - (nuint)raw;
+                nuint suffix = total - prefix - size;
+                if (prefix != 0 && munmap(raw, prefix) != 0)
+                {
+                    munmap(raw, total);
+                    return null;
+                }
+                if (suffix != 0 && munmap((byte*)aligned + size, suffix) != 0)
+                {
+                    munmap((void*)aligned, total - prefix);
+                    return null;
+                }
+                allocationBase = (void*)aligned;
+                allocationSize = size;
+            }
+            else
+            {
+                allocationBase = raw;
+                allocationSize = total;
+            }
+
+            if (commit && !Commit((void*)aligned, size))
+            {
+                OsFree(allocationBase, allocationSize);
+                allocationBase = null;
+                allocationSize = 0;
+                return null;
+            }
+            isZero = true;
+            return (void*)aligned;
+        }
+
+        public static bool OsFree(void* allocationBase, nuint allocationSize)
+        {
+            if (allocationBase == null) return true;
+            if (_isWindows) return VirtualFree(allocationBase, 0, MEM_RELEASE);
+            if (_isLinux || _isMacOS) return munmap(allocationBase, allocationSize) == 0;
+            AlignedFree(allocationBase);
+            return true;
+        }
+
+        // ===================================================================
         // OS page size & allocation granularity
         // Queried once via P/Invoke; cached thereafter.
-        //   Windows  : 4096 / 65536
-        //   Linux    : 4096 / 4096
-        //   macOS    : 4096 / 4096
+        //   Windows: queried with GetSystemInfo.
+        //   Unix: queried from Environment.SystemPageSize.
         // ===================================================================
         private static nuint _pageSize;
         private static nuint _allocGranularity;
@@ -196,11 +309,8 @@ namespace Mimalloc
             }
             else
             {
-                // Linux / macOS: PAGE_SIZE is always 4096 on x86-64 and ARM64.
-                // A fully portable solution would P/Invoke sysconf(_SC_PAGESIZE),
-                // but 4096 is correct for every platform Unity supports.
-                _pageSize         = 4096;
-                _allocGranularity = 4096;
+                _pageSize = (nuint)Environment.SystemPageSize;
+                _allocGranularity = _pageSize;
             }
         }
 
@@ -262,7 +372,10 @@ namespace Mimalloc
         // ===================================================================
         public static bool Commit(void* addr, nuint size)
         {
-            // AlignedAlloc always returns committed memory — nothing to do.
+            if (_isWindows)
+                return VirtualAlloc(addr, size, MEM_COMMIT, PAGE_READWRITE) != null;
+            if (_isLinux || _isMacOS)
+                return mprotect(addr, size, PROT_READ | PROT_WRITE) == 0;
             return true;
         }
 
@@ -276,24 +389,37 @@ namespace Mimalloc
             }
             if (_isLinux)
             {
-                try { return madvise(addr, size, MADV_DONTNEED) == 0; }
+                try
+                {
+                    if (madvise(addr, size, MADV_DONTNEED) != 0) return false;
+                    return mprotect(addr, size, PROT_NONE) == 0;
+                }
                 catch { return false; }
             }
             if (_isMacOS)
             {
-                // MADV_FREE is lazy (defers until memory pressure); preferred on macOS.
-                try { return madvise(addr, size, MADV_FREE) == 0; }
-                catch
+                try
                 {
-                    try { return madvise(addr, size, MADV_DONTNEED) == 0; }
-                    catch { return false; }
+                    if (madvise(addr, size, MADV_DONTNEED) != 0) return false;
+                    return mprotect(addr, size, PROT_NONE) == 0;
                 }
+                catch { return false; }
             }
             return true; // no-op on other platforms (WebGL, etc.)
         }
 
         public static bool Purge(void* addr, nuint size, bool allow_reset)
-            => allow_reset && Decommit(addr, size);
+        {
+            if (!allow_reset) return false;
+            if (_isWindows) return Decommit(addr, size);
+            if (_isLinux || _isMacOS)
+            {
+                int advice = MadviseFree;
+                if (madvise(addr, size, advice) == 0) return true;
+                return madvise(addr, size, MADV_DONTNEED) == 0;
+            }
+            return false;
+        }
 
         // ===================================================================
         // Thread ID
@@ -314,6 +440,15 @@ namespace Mimalloc
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static ulong ClockNow()
             => (ulong)System.Diagnostics.Stopwatch.GetTimestamp();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long ClockNowMilliseconds()
+        {
+            long ticks = System.Diagnostics.Stopwatch.GetTimestamp();
+            long frequency = System.Diagnostics.Stopwatch.Frequency;
+            return unchecked((ticks / frequency) * 1000 +
+                ((ticks % frequency) * 1000) / frequency);
+        }
 
         // ===================================================================
         // Cryptographic random bytes

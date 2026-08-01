@@ -23,10 +23,10 @@ namespace Mimalloc
 
             if (zero)
             {
-                if (page->free_is_zero)
-                    block->next = 0;
-                else
-                    MiLibc.mi_memzero_aligned(block, page->block_size);
+                // Until the v2.3.2 per-span zero tracking is fully ported we
+                // cannot prove that every recycled block is still zero. Do
+                // the full clear to preserve calloc/zalloc semantics.
+                MiLibc.mi_memzero_aligned(block, page->block_size);
             }
             return block;
         }
@@ -249,6 +249,7 @@ namespace Mimalloc
         {
             if (alignment == 0 || !MiLibc._mi_is_power_of_two(alignment)) return null;
             if (size > MI.MI_MAX_ALLOC_SIZE) return null;
+            if (alignment - 1 > MI.MI_MAX_ALLOC_SIZE - size) return null;
             // Fast path: naturally aligned?
             if (offset == 0 && alignment <= MI.MI_MAX_ALIGN_SIZE)
                 return mi_heap_malloc(heap, size);
@@ -269,10 +270,114 @@ namespace Mimalloc
 
         public static void* mi_zalloc_aligned(nuint size, nuint alignment)
         {
-            void* p = mi_malloc_aligned(size, alignment);
+            return mi_zalloc_aligned_at(size, alignment, 0);
+        }
+
+        public static void* mi_heap_zalloc_aligned_at(mi_heap_t* heap, nuint size, nuint alignment, nuint offset)
+        {
+            void* p = mi_heap_malloc_aligned_at(heap, size, alignment, offset);
             if (p != null) MiLibc.mi_memzero(p, size);
             return p;
         }
+
+        public static void* mi_heap_zalloc_aligned(mi_heap_t* heap, nuint size, nuint alignment)
+            => mi_heap_zalloc_aligned_at(heap, size, alignment, 0);
+
+        public static void* mi_zalloc_aligned_at(nuint size, nuint alignment, nuint offset)
+            => mi_heap_zalloc_aligned_at(MiInit.mi_prim_get_default_heap(), size, alignment, offset);
+
+        public static void* mi_heap_calloc_aligned_at(mi_heap_t* heap, nuint count, nuint size,
+            nuint alignment, nuint offset)
+        {
+            if (MiLibc.mi_count_size_overflow(count, size, out nuint total)) return null;
+            return mi_heap_zalloc_aligned_at(heap, total, alignment, offset);
+        }
+
+        public static void* mi_heap_calloc_aligned(mi_heap_t* heap, nuint count, nuint size, nuint alignment)
+            => mi_heap_calloc_aligned_at(heap, count, size, alignment, 0);
+
+        public static void* mi_calloc_aligned_at(nuint count, nuint size, nuint alignment, nuint offset)
+            => mi_heap_calloc_aligned_at(MiInit.mi_prim_get_default_heap(), count, size, alignment, offset);
+
+        public static void* mi_calloc_aligned(nuint count, nuint size, nuint alignment)
+            => mi_calloc_aligned_at(count, size, alignment, 0);
+
+        public static void* mi_heap_realloc_aligned_at(mi_heap_t* heap, void* p, nuint newsize,
+            nuint alignment, nuint offset)
+        {
+            if (alignment == 0 || !MiLibc._mi_is_power_of_two(alignment)) return null;
+            if (p == null) return mi_heap_malloc_aligned_at(heap, newsize, alignment, offset);
+
+            mi_page_t* page = MiPage.mi_validate_ptr_page(p, "mi_realloc_aligned_at");
+            if (page == null) return null;
+            nuint oldsize = MiPage._mi_usable_size(p, page);
+            bool alreadyAligned = (((nuint)p + offset) & (alignment - 1)) == 0;
+            if (alreadyAligned && newsize > 0 && newsize <= oldsize && newsize >= oldsize / 2)
+                return p;
+
+            void* newp = mi_heap_malloc_aligned_at(heap, newsize, alignment, offset);
+            if (newp == null) return null;
+            MiLibc.mi_memcpy(newp, p, newsize < oldsize ? newsize : oldsize);
+            MiFree.mi_free(p);
+            return newp;
+        }
+
+        public static void* mi_heap_realloc_aligned(mi_heap_t* heap, void* p, nuint newsize, nuint alignment)
+            => mi_heap_realloc_aligned_at(heap, p, newsize, alignment, 0);
+
+        public static void* mi_realloc_aligned_at(void* p, nuint newsize, nuint alignment, nuint offset)
+            => mi_heap_realloc_aligned_at(MiInit.mi_prim_get_default_heap(), p, newsize, alignment, offset);
+
+        public static void* mi_realloc_aligned(void* p, nuint newsize, nuint alignment)
+            => mi_realloc_aligned_at(p, newsize, alignment, 0);
+
+        public static void* mi_heap_reallocn_aligned_at(mi_heap_t* heap, void* p, nuint count,
+            nuint size, nuint alignment, nuint offset)
+        {
+            if (MiLibc.mi_count_size_overflow(count, size, out nuint total)) return null;
+            return mi_heap_realloc_aligned_at(heap, p, total, alignment, offset);
+        }
+
+        public static void* mi_reallocn_aligned_at(void* p, nuint count, nuint size,
+            nuint alignment, nuint offset)
+            => mi_heap_reallocn_aligned_at(MiInit.mi_prim_get_default_heap(), p,
+                count, size, alignment, offset);
+
+        public static void* mi_reallocn_aligned(void* p, nuint count, nuint size, nuint alignment)
+            => mi_reallocn_aligned_at(p, count, size, alignment, 0);
+
+        public static void* mi_heap_rezalloc_aligned_at(mi_heap_t* heap, void* p, nuint newsize,
+            nuint alignment, nuint offset)
+        {
+            if (p == null) return mi_heap_zalloc_aligned_at(heap, newsize, alignment, offset);
+            mi_page_t* page = MiPage.mi_validate_ptr_page(p, "mi_rezalloc_aligned_at");
+            if (page == null) return null;
+            nuint oldsize = MiPage._mi_usable_size(p, page);
+            void* newp = mi_heap_zalloc_aligned_at(heap, newsize, alignment, offset);
+            if (newp == null) return null;
+            MiLibc.mi_memcpy(newp, p, newsize < oldsize ? newsize : oldsize);
+            MiFree.mi_free(p);
+            return newp;
+        }
+
+        public static void* mi_heap_rezalloc_aligned(mi_heap_t* heap, void* p, nuint newsize, nuint alignment)
+            => mi_heap_rezalloc_aligned_at(heap, p, newsize, alignment, 0);
+
+        public static void* mi_rezalloc_aligned_at(void* p, nuint newsize, nuint alignment, nuint offset)
+            => mi_heap_rezalloc_aligned_at(MiInit.mi_prim_get_default_heap(), p, newsize, alignment, offset);
+
+        public static void* mi_rezalloc_aligned(void* p, nuint newsize, nuint alignment)
+            => mi_rezalloc_aligned_at(p, newsize, alignment, 0);
+
+        public static void* mi_recalloc_aligned_at(void* p, nuint count, nuint size,
+            nuint alignment, nuint offset)
+        {
+            if (MiLibc.mi_count_size_overflow(count, size, out nuint total)) return null;
+            return mi_rezalloc_aligned_at(p, total, alignment, offset);
+        }
+
+        public static void* mi_recalloc_aligned(void* p, nuint count, nuint size, nuint alignment)
+            => mi_recalloc_aligned_at(p, count, size, alignment, 0);
 
         private static bool mi_malloc_is_naturally_aligned(nuint size, nuint alignment)
         {
@@ -285,9 +390,23 @@ namespace Mimalloc
         private static void* mi_heap_malloc_zero_aligned_overalloc(mi_heap_t* heap, nuint size, nuint alignment,
             nuint offset, bool zero, nuint* usable)
         {
-            nuint oversize = (size < MI.MI_MAX_ALIGN_SIZE ? MI.MI_MAX_ALIGN_SIZE : size) + alignment - 1;
             nuint post_usable;
-            void* p = _mi_heap_malloc_zero_ex(heap, oversize, zero, 0, &post_usable);
+            void* p;
+            if (alignment > MI.MI_BLOCK_ALIGNMENT_MAX)
+            {
+                // v2.3.2 places the aligned address exactly one segment after
+                // the metadata. Very large offset alignment is unsupported.
+                if (offset != 0) return null;
+                nuint hugeSize = size <= MI.MI_SMALL_SIZE_MAX ? MI.MI_SMALL_SIZE_MAX + 1 : size;
+                p = _mi_heap_malloc_zero_ex(heap, hugeSize, false, alignment, &post_usable);
+            }
+            else
+            {
+                nuint baseSize = size < MI.MI_MAX_ALIGN_SIZE ? MI.MI_MAX_ALIGN_SIZE : size;
+                if (alignment - 1 > MI.MI_MAX_ALLOC_SIZE - baseSize) return null;
+                nuint oversize = baseSize + alignment - 1;
+                p = _mi_heap_malloc_zero_ex(heap, oversize, zero, 0, &post_usable);
+            }
             if (p == null) return null;
 
             nuint align_mask = alignment - 1;
@@ -300,6 +419,8 @@ namespace Mimalloc
                 mi_page_t* page = MiPage.mi_validate_ptr_page(p, "mi_malloc_aligned");
                 if (page != null) MiPage.mi_page_set_has_aligned(page, true);
             }
+            if (zero && alignment > MI.MI_BLOCK_ALIGNMENT_MAX)
+                MiLibc.mi_memzero(aligned_p, size);
             if (usable != null) *usable = post_usable > adjust ? post_usable - adjust : 0;
             return aligned_p;
         }

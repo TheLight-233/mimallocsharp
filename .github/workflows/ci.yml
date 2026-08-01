@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+      - run: dotnet restore MiMallocSharp.sln
+      - run: dotnet build MiMallocSharp.sln -c Release --no-restore
+      - run: dotnet run --project tests/MiMallocSharp.Tests/MiMallocSharp.Tests.csproj -c Release -f net10.0 --no-build
+      - run: dotnet pack src/MiMallocSharp/MiMallocSharp.csproj -c Release --no-build
+
+  windows-x86:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          architecture: x86
+          dotnet-version: 10.0.x
+      - run: dotnet restore MiMallocSharp.sln
+      - run: dotnet build MiMallocSharp.sln -c Release --no-restore -p:PlatformTarget=x86
+      - run: dotnet run --project tests/MiMallocSharp.Tests/MiMallocSharp.Tests.csproj -c Release -f net10.0 --no-build -p:PlatformTarget=x86

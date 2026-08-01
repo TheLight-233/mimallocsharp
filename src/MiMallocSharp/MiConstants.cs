@@ -9,7 +9,9 @@ namespace Mimalloc
         // -------------------------------------------------------
         // Version
         // -------------------------------------------------------
-        public const int MI_MALLOC_VERSION = 212;
+        // mimalloc v2.3.2. Upstream encodes this as major + two-digit minor
+        // + two-digit patch (2.3.2 => 20302).
+        public const int MI_MALLOC_VERSION = 20302;
 
         // -------------------------------------------------------
         // Sizes
@@ -38,23 +40,35 @@ namespace Mimalloc
         // -------------------------------------------------------
         // Segment / page constants
         // -------------------------------------------------------
-        public const nuint MI_SEGMENT_SLICE_SIZE   = 65536;          // 64 KiB slices
-        public const nuint MI_SEGMENT_SIZE         = 4 * MI_MiB;     // 4 MiB per segment
-        public const nuint MI_SEGMENT_ALIGN        = MI_SEGMENT_SIZE;
-        public const int   MI_SLICES_PER_SEGMENT   = (int)(MI_SEGMENT_SIZE / MI_SEGMENT_SLICE_SIZE); // 64
+        // v2.3.2: 64 KiB slices and 32 MiB segments on 64-bit; 32 KiB slices
+        // and 4 MiB segments on 32-bit.
+        public static readonly int MI_SEGMENT_SLICE_SHIFT = 13 + (IntPtr.Size == 8 ? 3 : 2);
+        public static readonly int MI_SEGMENT_SHIFT = (IntPtr.Size == 8 ? 9 : 7) + MI_SEGMENT_SLICE_SHIFT;
+        public static readonly nuint MI_SEGMENT_SLICE_SIZE = (nuint)1 << MI_SEGMENT_SLICE_SHIFT;
+        public static readonly nuint MI_SEGMENT_SIZE = (nuint)1 << MI_SEGMENT_SHIFT;
+        public static readonly nuint MI_SEGMENT_ALIGN = MI_SEGMENT_SIZE;
+        public static readonly int MI_SLICES_PER_SEGMENT =
+            (int)(MI_SEGMENT_SIZE / MI_SEGMENT_SLICE_SIZE);
 
-        // Commit mask: one nuint covers MI_SIZE_BITS slice-bits.
-        // 64-bit: ceil(64 slices / 64 bits) = 1 field
-        // 32-bit: ceil(64 slices / 32 bits) = 2 fields
-        // Computed at runtime so the struct (mask0 + mask1) is always large enough.
+        // v2.3.2 tracks commit state at slice granularity.
+        public static readonly nuint MI_MINIMAL_COMMIT_SIZE = MI_SEGMENT_SLICE_SIZE;
+        public static readonly nuint MI_COMMIT_SIZE = MI_SEGMENT_SLICE_SIZE;
+        public static readonly int MI_COMMIT_MASK_BITS = MI_SLICES_PER_SEGMENT;
+
+        // One bit per commit-sized slice: 8 fields on 64-bit and 4 on 32-bit.
         public static readonly int MI_COMMIT_MASK_FIELD_COUNT =
-            (MI_SLICES_PER_SEGMENT + IntPtr.Size * 8 - 1) / (IntPtr.Size * 8);
+            (MI_COMMIT_MASK_BITS + IntPtr.Size * 8 - 1) / (IntPtr.Size * 8);
 
         // -------------------------------------------------------
         // Object size classes
         // -------------------------------------------------------
         public const int   MI_MAX_ALIGN_SIZE       = 16;
-        public const nuint MI_MAX_ALIGN_GUARANTEE  = 8 * 1024;
+        public static readonly nuint MI_SMALL_PAGE_SIZE = MI_SEGMENT_SLICE_SIZE;
+        public static readonly nuint MI_MEDIUM_PAGE_SIZE = 8 * MI_SMALL_PAGE_SIZE;
+        public static readonly nuint MI_SMALL_OBJ_SIZE_MAX = MI_SMALL_PAGE_SIZE / 8;
+        public static readonly nuint MI_MEDIUM_OBJ_SIZE_MAX = MI_MEDIUM_PAGE_SIZE / 8;
+        public static readonly nuint MI_MAX_ALIGN_GUARANTEE = MI_MEDIUM_OBJ_SIZE_MAX;
+        public static readonly nuint MI_BLOCK_ALIGNMENT_MAX = MI_SEGMENT_SIZE / 2;
 
         // MI_SMALL_WSIZE_MAX is the number of *words* (not bytes) that fit in
         // the small-object range.  A "word" is sizeof(void*) bytes.
@@ -66,10 +80,8 @@ namespace Mimalloc
         public static readonly nuint MI_SMALL_SIZE_MAX =
             (nuint)(MI_SMALL_WSIZE_MAX * IntPtr.Size);  // 512 B (32-bit) | 1024 B (64-bit)
 
-        // From init.c: MI_MEDIUM_OBJ_WSIZE_MAX = 655359 words
-        public const nuint MI_MEDIUM_OBJ_WSIZE_MAX = 655359;
-        public static readonly nuint MI_MEDIUM_OBJ_SIZE_MAX =
-            (nuint)((ulong)MI_MEDIUM_OBJ_WSIZE_MAX * (ulong)IntPtr.Size);
+        public static readonly nuint MI_MEDIUM_OBJ_WSIZE_MAX =
+            MI_MEDIUM_OBJ_SIZE_MAX / (nuint)IntPtr.Size;
 
         // -------------------------------------------------------
         // Page queues / bins
@@ -121,12 +133,11 @@ namespace Mimalloc
         // -------------------------------------------------------
         // Misc
         // -------------------------------------------------------
-        public static nuint MI_MAX_ALLOC_SIZE => unchecked((nuint)(ulong.MaxValue / 2));
-        public const int   MI_MAX_ALIGN_GUARANTEE_LOG2 = 13;
+        public static readonly nuint MI_MAX_ALLOC_SIZE = IntPtr.Size == 8
+            ? MI_SEGMENT_SLICE_SIZE * ((nuint)uint.MaxValue - 1)
+            : (nuint)int.MaxValue;
 
-        // Large-object threshold: last regular bin × word size
-        public static readonly nuint MI_LARGE_OBJ_SIZE_MAX =
-            (nuint)(524288UL * (ulong)IntPtr.Size);  // 2 MiB (32-bit) | 4 MiB (64-bit)
+        public static readonly nuint MI_LARGE_OBJ_SIZE_MAX = MI_SEGMENT_SIZE / 2;
 
         // Bitmap field width in bits = width of nuint in bits
         public static readonly int MI_BITMAP_FIELD_BITS = IntPtr.Size * 8;  // 32 or 64
@@ -144,7 +155,7 @@ namespace Mimalloc
 
         // Arena
         public const int   MI_MAX_ARENAS       = 112;
-        public const nuint MI_ARENA_BLOCK_SIZE = MI_SEGMENT_ALIGN;
+        public static readonly nuint MI_ARENA_BLOCK_SIZE = MI_SEGMENT_ALIGN;
 
         // Thread-local segment span queues
         public const int MI_SEGMENT_BIN_MAX = 35;
@@ -153,7 +164,7 @@ namespace Mimalloc
         public const int MI_CHACHA_ROUNDS = 20;
 
         // Options
-        public const int MI_OPTION_COUNT = 32;
+        public const int MI_OPTION_COUNT = 38;
 
         // max error/warning count
         public const long MI_MAX_ERROR_COUNT   = 16;

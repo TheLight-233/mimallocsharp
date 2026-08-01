@@ -39,9 +39,11 @@ namespace Mimalloc
         {
             nuint prev;
             if (sizeof(nuint) == 8)
-                prev = (nuint)(ulong)Interlocked.CompareExchange(ref *(long*)p, (long)(ulong)desired, (long)(ulong)expected);
+                prev = unchecked((nuint)(ulong)Interlocked.CompareExchange(ref *(long*)p,
+                    unchecked((long)(ulong)desired), unchecked((long)(ulong)expected)));
             else
-                prev = (nuint)(uint)Interlocked.CompareExchange(ref *(int*)p, (int)(uint)desired, (int)(uint)expected);
+                prev = unchecked((nuint)(uint)Interlocked.CompareExchange(ref *(int*)p,
+                    unchecked((int)(uint)desired), unchecked((int)(uint)expected)));
             if (prev == expected) return true;
             expected = prev;
             return false;
@@ -67,9 +69,15 @@ namespace Mimalloc
         public static nuint add_acq_rel(nuint* p, nuint add)
         {
             if (sizeof(nuint) == 8)
-                return (nuint)(ulong)Interlocked.Add(ref *(long*)p, (long)(ulong)add) - add;
+            {
+                long current = Interlocked.Add(ref *(long*)p, unchecked((long)(ulong)add));
+                return unchecked((nuint)((ulong)current - (ulong)add));
+            }
             else
-                return (nuint)(uint)Interlocked.Add(ref *(int*)p, (int)(uint)add) - add;
+            {
+                int current = Interlocked.Add(ref *(int*)p, unchecked((int)(uint)add));
+                return unchecked((nuint)((uint)current - (uint)add));
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -94,9 +102,11 @@ namespace Mimalloc
         public static nuint exchange_acq_rel(nuint* p, nuint v)
         {
             if (sizeof(nuint) == 8)
-                return (nuint)(ulong)Interlocked.Exchange(ref *(long*)p, (long)(ulong)v);
+                return unchecked((nuint)(ulong)Interlocked.Exchange(ref *(long*)p,
+                    unchecked((long)(ulong)v)));
             else
-                return (nuint)(uint)Interlocked.Exchange(ref *(int*)p, (int)(uint)v);
+                return unchecked((nuint)(uint)Interlocked.Exchange(ref *(int*)p,
+                    unchecked((int)(uint)v)));
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

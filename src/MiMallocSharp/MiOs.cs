@@ -27,7 +27,7 @@ namespace Mimalloc
             _config.virtual_address_bits= (byte)(IntPtr.Size >= 8 ? 48 : 32);
             _config.has_overcommit      = 1;
             _config.can_partial_free    = 0;
-            _config.has_virtual_reserve = 0;
+            _config.has_virtual_reserve = MiPlatform.SupportsVirtualMemory ? (byte)1 : (byte)0;
         }
 
         public static void _mi_os_init() => EnsureConfig();
@@ -72,11 +72,12 @@ namespace Mimalloc
             return id;
         }
 
-        public static mi_memid_t _mi_memid_create_os(void* p, nuint size, bool committed, bool zero, bool is_large)
+        public static mi_memid_t _mi_memid_create_os(void* allocationBase, nuint allocationSize,
+            bool committed, bool zero, bool is_large)
         {
             mi_memid_t id = default;
-            id.mem.os.@base      = p;
-            id.mem.os.alignment  = 0;
+            id.mem.os.@base      = allocationBase;
+            id.mem.os.size       = allocationSize;
             id.memkind           = MI.MI_MEM_OS;
             id.initially_committed = committed ? (byte)1 : (byte)0;
             id.initially_zero      = zero      ? (byte)1 : (byte)0;
@@ -92,9 +93,13 @@ namespace Mimalloc
             *memid = _mi_memid_none();
             if (size == 0) return null;
             nuint aligned_size = _mi_os_good_alloc_size(size);
-            void* p = MiPlatform.AlignedAlloc(aligned_size, _mi_os_page_size());
+            void* allocationBase;
+            nuint allocationSize;
+            bool isZero;
+            void* p = MiPlatform.OsAllocAligned(aligned_size, _mi_os_page_size(), true,
+                out allocationBase, out allocationSize, out isZero);
             if (p == null) return null;
-            *memid = _mi_memid_create_os(p, aligned_size, true, false, false);
+            *memid = _mi_memid_create_os(allocationBase, allocationSize, true, isZero, false);
             fixed (mi_stats_t* s = &MiStats._mi_stats_main)
             {
                 MiStats._mi_stat_increase(&s->reserved, aligned_size);
@@ -120,9 +125,13 @@ namespace Mimalloc
             if (size == 0) return null;
             if (alignment < _mi_os_page_size()) alignment = _mi_os_page_size();
             nuint aligned_size = _mi_os_good_alloc_size(size);
-            void* p = MiPlatform.AlignedAlloc(aligned_size, alignment);
+            void* allocationBase;
+            nuint allocationSize;
+            bool isZero;
+            void* p = MiPlatform.OsAllocAligned(aligned_size, alignment, commit,
+                out allocationBase, out allocationSize, out isZero);
             if (p == null) return null;
-            *memid = _mi_memid_create_os(p, aligned_size, commit, false, false);
+            *memid = _mi_memid_create_os(allocationBase, allocationSize, commit, isZero, false);
             fixed (mi_stats_t* s = &MiStats._mi_stats_main)
             {
                 MiStats._mi_stat_increase(&s->reserved, aligned_size);
@@ -134,43 +143,86 @@ namespace Mimalloc
         public static void* _mi_os_alloc_aligned_at_offset(nuint size, nuint alignment, nuint offset, bool commit, bool allow_large, mi_memid_t* memid)
         {
             if (offset == 0) return _mi_os_alloc_aligned(size, alignment, commit, allow_large, memid);
-            nuint extra = MiLibc._mi_align_up(offset, alignment) - offset;
-            nuint oversize = size + extra;
-            void* start = _mi_os_alloc_aligned(oversize, alignment, commit, allow_large, memid);
-            if (start == null) return null;
-            void* p = (byte*)start + extra;
+            *memid = _mi_memid_none();
+            if (size == 0 || alignment == 0 || !MiLibc._mi_is_power_of_two(alignment)) return null;
+            if (alignment < _mi_os_page_size()) alignment = _mi_os_page_size();
+            nuint alignedSize = _mi_os_good_alloc_size(size);
+            void* allocationBase;
+            nuint allocationSize;
+            bool isZero;
+            void* p = MiPlatform.OsAllocAlignedAtOffset(alignedSize, alignment, offset, commit,
+                out allocationBase, out allocationSize, out isZero);
+            if (p == null) return null;
+            *memid = _mi_memid_create_os(allocationBase, allocationSize, commit, isZero, false);
+            fixed (mi_stats_t* stats = &MiStats._mi_stats_main)
+            {
+                MiStats._mi_stat_increase(&stats->reserved, alignedSize);
+                if (commit) MiStats._mi_stat_increase(&stats->committed, alignedSize);
+            }
             return p;
         }
 
         public static void _mi_os_free(void* p, nuint size, mi_memid_t memid)
+            => _mi_os_free_ex(p, size,
+                memid.initially_committed != 0 ? _mi_os_good_alloc_size(size) : 0, memid);
+
+        public static void _mi_os_free_ex(void* p, nuint size, nuint committedSize, mi_memid_t memid)
         {
             if (p == null || size == 0) return;
             nuint aligned_size = _mi_os_good_alloc_size(size);
+            if (committedSize > aligned_size) committedSize = aligned_size;
             fixed (mi_stats_t* s = &MiStats._mi_stats_main)
             {
                 MiStats._mi_stat_decrease(&s->reserved, aligned_size);
-                MiStats._mi_stat_decrease(&s->committed, aligned_size);
+                MiStats._mi_stat_decrease(&s->committed, committedSize);
             }
             if (memid.memkind == MI.MI_MEM_OS || memid.memkind == MI.MI_MEM_OS_HUGE)
-                MiPlatform.AlignedFree(memid.mem.os.@base);
+                MiPlatform.OsFree(memid.mem.os.@base, memid.mem.os.size);
         }
 
         // -------------------------------------------------------
         // Commit / Decommit / Purge / Protect
         // -------------------------------------------------------
         public static bool _mi_os_commit(void* addr, nuint size, bool* is_zero)
-        {
-            if (is_zero != null) *is_zero = false;
-            return MiPlatform.Commit(addr, size);
-        }
+            => _mi_os_commit_ex(addr, size, is_zero, size);
 
         public static bool _mi_os_commit_ex(void* addr, nuint size, bool* is_zero, nuint stat_size)
-            => _mi_os_commit(addr, size, is_zero);
+        {
+            if (is_zero != null) *is_zero = false;
+            fixed (mi_stats_t* s = &MiStats._mi_stats_main)
+                MiStats._mi_stat_increase(&s->commit_calls, 1);
+            bool ok = MiPlatform.Commit(addr, size);
+            if (!ok) return false;
+            if (is_zero != null) *is_zero = true;
+            fixed (mi_stats_t* s = &MiStats._mi_stats_main)
+                MiStats._mi_stat_increase(&s->committed, stat_size);
+            return ok;
+        }
 
         public static bool _mi_os_decommit(void* addr, nuint size)
-            => MiPlatform.Decommit(addr, size);
+        {
+            bool ok = MiPlatform.Decommit(addr, size);
+            if (ok)
+            {
+                fixed (mi_stats_t* s = &MiStats._mi_stats_main)
+                    MiStats._mi_stat_decrease(&s->committed, size);
+            }
+            return ok;
+        }
 
-        public static bool _mi_os_reset(void* addr, nuint size) => true; // no-op
+        public static bool _mi_os_reset(void* addr, nuint size)
+        {
+            bool ok = MiPlatform.Purge(addr, size, true);
+            if (ok)
+            {
+                fixed (mi_stats_t* s = &MiStats._mi_stats_main)
+                {
+                    MiStats._mi_stat_increase(&s->reset, size);
+                    MiStats._mi_stat_increase(&s->reset_calls, 1);
+                }
+            }
+            return ok;
+        }
 
         public static bool _mi_os_purge(void* p, nuint size)
             => _mi_os_purge_ex(p, size, true, size);
@@ -178,7 +230,23 @@ namespace Mimalloc
         public static bool _mi_os_purge_ex(void* p, nuint size, bool allow_reset, nuint stat_size)
         {
             if (MiOptions.mi_option_get(mi_option_t.mi_option_purge_delay) < 0) return false;
-            // In our managed impl, we don't actually decommit -- just accept it
+            fixed (mi_stats_t* s = &MiStats._mi_stats_main)
+            {
+                MiStats._mi_stat_increase(&s->purge_calls, 1);
+                MiStats._mi_stat_increase(&s->purged, size);
+            }
+            bool decommit = MiOptions.mi_option_is_enabled(mi_option_t.mi_option_purge_decommits);
+            if (decommit)
+            {
+                bool ok = MiPlatform.Decommit(p, size);
+                if (ok)
+                {
+                    fixed (mi_stats_t* s = &MiStats._mi_stats_main)
+                        MiStats._mi_stat_decrease(&s->committed, stat_size);
+                }
+                return ok; // true means the range needs recommitting
+            }
+            if (allow_reset) _mi_os_reset(p, size);
             return false;
         }
 
@@ -212,8 +280,11 @@ namespace Mimalloc
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static mi_segment_t* _mi_ptr_segment(void* p)
         {
-            // round down to segment alignment (MI_SEGMENT_ALIGN = 4 MiB)
-            return (mi_segment_t*)((nuint)p & ~(MI.MI_SEGMENT_ALIGN - 1));
+            if (p == null) return null;
+            // Subtract one before rounding: a large aligned pointer may land
+            // exactly on the next segment boundary while its metadata lives
+            // in the preceding segment-aligned region.
+            return (mi_segment_t*)(((nuint)p - 1) & ~(MI.MI_SEGMENT_ALIGN - 1));
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

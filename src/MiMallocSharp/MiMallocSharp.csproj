@@ -5,16 +5,28 @@
     <RootNamespace>Mimalloc</RootNamespace>
     <AssemblyName>MiMallocSharp</AssemblyName>
     <PackageId>MiMallocSharp</PackageId>
-    <Version>0.1.0</Version>
-    <Description>A community C# translation of Microsoft's mimalloc allocator.</Description>
+    <Version>0.2.0</Version>
+    <Description>A cross-platform C# translation of mimalloc v2.3.2.</Description>
     <PackageTags>mimalloc;allocator;memory;performance;native;unsafe</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <RepositoryUrl>https://github.com/TheLight-233/MiMallocSharp</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageProjectUrl>https://github.com/TheLight-233/MiMallocSharp</PackageProjectUrl>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
     <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+    <None Include="..\..\UPSTREAM.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>MiMallocSharp.Tests</_Parameter1>
+    </AssemblyAttribute>
   </ItemGroup>
 </Project>

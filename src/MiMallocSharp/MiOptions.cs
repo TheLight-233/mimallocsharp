@@ -1,6 +1,7 @@
 // C# translation of mimalloc/src/options.c
 using System;
 using System.Runtime.CompilerServices;
+using System.Threading;
 
 namespace Mimalloc
 {
@@ -11,7 +12,8 @@ namespace Mimalloc
         // -------------------------------------------------------
         private static readonly long[] _optionValues = new long[(int)mi_option_t._mi_option_last];
         private static readonly mi_init_t[] _optionInit = new mi_init_t[(int)mi_option_t._mi_option_last];
-        private static bool _initialized = false;
+        private static volatile bool _initialized;
+        private static readonly object _initLock = new object();
 
         // Default values from options.c
         private static void _SetDefaults()
@@ -26,25 +28,32 @@ namespace Mimalloc
             Set(mi_option_t.mi_option_reserve_huge_os_pages, 0);
             Set(mi_option_t.mi_option_reserve_huge_os_pages_at, -1);
             Set(mi_option_t.mi_option_reserve_os_memory, 0);
-            Set(mi_option_t.mi_option_abandoned_page_purge, 1);
+            Set(mi_option_t.mi_option_abandoned_page_purge, 0);
             Set(mi_option_t.mi_option_eager_commit_delay, 1);
             Set(mi_option_t.mi_option_purge_delay, 10);   // 10ms
             Set(mi_option_t.mi_option_use_numa_nodes, 0);
             Set(mi_option_t.mi_option_disallow_os_alloc, 0);
             Set(mi_option_t.mi_option_os_tag, 100);
-            Set(mi_option_t.mi_option_max_errors, 16);
-            Set(mi_option_t.mi_option_max_warnings, 16);
-            Set(mi_option_t.mi_option_max_segment_reclaim, 2);
+            Set(mi_option_t.mi_option_max_errors, 32);
+            Set(mi_option_t.mi_option_max_warnings, 32);
+            Set(mi_option_t.mi_option_max_segment_reclaim, 10);
             Set(mi_option_t.mi_option_destroy_on_exit, 0);
-            Set(mi_option_t.mi_option_arena_reserve,   1024 * 1024); // 1GiB in KiB
-            Set(mi_option_t.mi_option_arena_purge_mult, 1);
+            Set(mi_option_t.mi_option_arena_reserve,
+                IntPtr.Size == 8 ? 1024 * 1024 : 128 * 1024);
+            Set(mi_option_t.mi_option_arena_purge_mult, 10);
+            Set(mi_option_t.mi_option_purge_extend_delay, 1);
+            Set(mi_option_t.mi_option_abandoned_reclaim_on_free, 0);
             Set(mi_option_t.mi_option_disallow_arena_alloc, 0);
-            Set(mi_option_t.mi_option_retry_on_oom, 0);
+            Set(mi_option_t.mi_option_retry_on_oom, 400);
             Set(mi_option_t.mi_option_visit_abandoned, 0);
             Set(mi_option_t.mi_option_guarded_min, 0);
-            Set(mi_option_t.mi_option_guarded_max, 0);
+            Set(mi_option_t.mi_option_guarded_max, (long)MI.MI_GiB);
             Set(mi_option_t.mi_option_guarded_precise, 0);
             Set(mi_option_t.mi_option_guarded_sample_rate, 0);
+            Set(mi_option_t.mi_option_guarded_sample_seed, 0);
+            Set(mi_option_t.mi_option_target_segments_per_thread, 0);
+            Set(mi_option_t.mi_option_generic_collect, 10000);
+            Set(mi_option_t.mi_option_allow_thp, 1);
         }
 
         private static void Set(mi_option_t opt, long value)
@@ -63,11 +72,14 @@ namespace Mimalloc
         public static void _mi_options_init()
         {
             if (_initialized) return;
-            _initialized = true;
-            _SetDefaults();
-            // Read environment variables
-            for (int i = 0; i < (int)mi_option_t._mi_option_last; i++)
-                _ReadEnv((mi_option_t)i);
+            lock (_initLock)
+            {
+                if (_initialized) return;
+                _SetDefaults();
+                for (int i = 0; i < (int)mi_option_t._mi_option_last; i++)
+                    _ReadEnv((mi_option_t)i);
+                _initialized = true;
+            }
         }
 
         private static readonly string[] _optionNames = new string[]
@@ -78,8 +90,10 @@ namespace Mimalloc
             "deprecated_page_reset","abandoned_page_purge","deprecated_segment_reset",
             "eager_commit_delay","purge_delay","use_numa_nodes","disallow_os_alloc",
             "os_tag","max_errors","max_warnings","max_segment_reclaim","destroy_on_exit",
-            "arena_reserve","arena_purge_mult","disallow_arena_alloc","retry_on_oom",
-            "visit_abandoned","guarded_min","guarded_max","guarded_precise","guarded_sample_rate"
+            "arena_reserve","arena_purge_mult","purge_extend_delay","abandoned_reclaim_on_free",
+            "disallow_arena_alloc","retry_on_oom","visit_abandoned","guarded_min","guarded_max",
+            "guarded_precise","guarded_sample_rate","guarded_sample_seed",
+            "target_segments_per_thread","generic_collect","allow_thp"
         };
 
         private static void _ReadEnv(mi_option_t opt)
@@ -87,7 +101,7 @@ namespace Mimalloc
             int idx = (int)opt;
             string name = idx < _optionNames.Length ? _optionNames[idx] : opt.ToString();
             string? val = Environment.GetEnvironmentVariable("mimalloc_" + name)
-                       ?? Environment.GetEnvironmentVariable("MIMALLOC_" + name);
+                       ?? Environment.GetEnvironmentVariable("MIMALLOC_" + name.ToUpperInvariant());
             if (val == null) return;
             string upper = val.Trim().ToUpperInvariant();
             if (upper == "1" || upper == "TRUE" || upper == "YES" || upper == "ON")
@@ -115,6 +129,16 @@ namespace Mimalloc
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool mi_option_is_enabled(mi_option_t opt) => mi_option_get(opt) != 0;
+
+        public static void mi_option_set_enabled(mi_option_t opt, bool enabled)
+            => mi_option_set(opt, enabled ? 1 : 0);
+
+        public static void mi_option_set_enabled_default(mi_option_t opt, bool enabled)
+            => mi_option_set_default(opt, enabled ? 1 : 0);
+
+        public static void mi_option_enable(mi_option_t opt) => mi_option_set_enabled(opt, true);
+
+        public static void mi_option_disable(mi_option_t opt) => mi_option_set_enabled(opt, false);
 
         public static void mi_option_set(mi_option_t opt, long value)
         {
@@ -147,11 +171,11 @@ namespace Mimalloc
         // Purge extend delay
         public static long mi_option_purge_extend_delay()
         {
-            long d = mi_option_get(mi_option_t.mi_option_purge_delay);
-            return d <= 0 ? 0 : (d / 8 < 1 ? 1 : d / 8);
+            long d = mi_option_get(mi_option_t.mi_option_purge_extend_delay);
+            return d <= 0 ? 0 : d;
         }
 
-        // Abandoned reclaim on free option (not in enum above, treat as 1)
-        public static long mi_option_abandoned_reclaim_on_free() => 1;
+        public static long mi_option_abandoned_reclaim_on_free()
+            => mi_option_get(mi_option_t.mi_option_abandoned_reclaim_on_free);
     }
 }

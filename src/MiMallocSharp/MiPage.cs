@@ -215,6 +215,12 @@ namespace Mimalloc
             heap->page_count++;
         }
 
+        public static void _mi_page_reclaim(mi_heap_t* heap, mi_page_t* page)
+        {
+            mi_page_queue_t* queue = mi_heap_page_queue_of(heap, page);
+            mi_page_queue_push(heap, queue, page);
+        }
+
         private static bool mi_page_queue_is_huge(mi_page_queue_t* pq)
             => pq->block_size == (MI.MI_MEDIUM_OBJ_SIZE_MAX + (nuint)sizeof(nuint));
 
@@ -428,7 +434,13 @@ namespace Mimalloc
         // Usable size
         // -------------------------------------------------------
         public static nuint _mi_usable_size(void* p, mi_page_t* page)
-            => mi_page_usable_block_size(page);
+        {
+            nuint usable = mi_page_usable_block_size(page);
+            if (p == null || !mi_page_has_aligned(page)) return usable;
+            mi_block_t* block = _mi_page_ptr_unalign(page, p);
+            nuint adjustment = (nuint)p - (nuint)block;
+            return adjustment < usable ? usable - adjustment : 0;
+        }
 
         // -------------------------------------------------------
         // Page retire / free / abandon
@@ -539,7 +551,23 @@ namespace Mimalloc
             nuint alloc_size = (pq != null && !mi_page_queue_is_huge(pq) && !mi_page_queue_is_full(pq))
                              ? pq->block_size : size;
             page = mi_page_fresh_alloc(heap, pq, alloc_size, huge_alignment);
-            if (page == null) return null;
+            if (page == null)
+            {
+                // Segment allocation may have reclaimed an abandoned page of
+                // this size instead of returning a fresh page. Retry the queue.
+                page = pq->first;
+                while (page != null)
+                {
+                    _mi_page_free_collect(page, false);
+                    if (mi_page_immediate_available(page))
+                    {
+                        if (usable != null) *usable = mi_page_usable_block_size(page);
+                        return page;
+                    }
+                    page = page->next;
+                }
+                return null;
+            }
             if (usable != null) *usable = mi_page_usable_block_size(page);
             return page;
         }

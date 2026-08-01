@@ -71,6 +71,9 @@ namespace Mimalloc
 
             int c = collect;
             mi_heap_visit_pages(heap, mi_heap_page_collect, &c, null);
+
+            if (collect == MI_FORCE && heap->no_reclaim == 0)
+                MiSegment._mi_abandoned_collect(heap, true, &heap->tld->segments);
         }
 
         // -------------------------------------------------------
@@ -110,7 +113,7 @@ namespace Mimalloc
             mi_segment_t* segment = MiOs._mi_ptr_segment(p);
             if (segment == null) return 0;
             mi_page_t* page = MiSegment._mi_segment_page_of(segment, p);
-            return MiPage.mi_page_usable_block_size(page);
+            return MiPage._mi_usable_size(p, page);
         }
 
         public static nuint mi_good_size(nuint size)
@@ -121,6 +124,15 @@ namespace Mimalloc
                 return MiPage.heap_page_queue(MiInit.mi_prim_get_default_heap(), bin)->block_size;
             }
             return MiLibc._mi_align_up(size + (nuint)MI.MI_PADDING_SIZE, MiOs._mi_os_page_size());
+        }
+
+        public static bool mi_heap_contains_block(mi_heap_t* heap, void* p)
+        {
+            if (!MiInit.mi_heap_is_initialized(heap) || p == null) return false;
+            mi_segment_t* segment = MiOs._mi_ptr_segment(p);
+            if (segment == null || !MiSegmentMap.mi_is_in_heap_region(p)) return false;
+            mi_page_t* page = MiSegment._mi_segment_page_of(segment, p);
+            return page != null && MiPage.mi_page_heap(page) == heap;
         }
     }
 }

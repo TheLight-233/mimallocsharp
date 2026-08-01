@@ -236,20 +236,23 @@ namespace Mimalloc
         // -------------------------------------------------------
         public static nuint _mi_random_shuffle(nuint x)
         {
-            if (sizeof(nuint) == 8)
+            unchecked
             {
-                ulong v = (ulong)x;
-                v ^= v >> 30; v *= 0xbf58476d1ce4e5b9UL;
-                v ^= v >> 27; v *= 0x94d049bb133111ebUL;
-                v ^= v >> 31;
-                return (nuint)v;
-            }
-            else
-            {
-                uint v = (uint)x;
-                v ^= v >> 16; v *= 0x45d9f3bu;
-                v ^= v >> 16;
-                return (nuint)v;
+                if (sizeof(nuint) == 8)
+                {
+                    ulong v = (ulong)x;
+                    v ^= v >> 30; v *= 0xbf58476d1ce4e5b9UL;
+                    v ^= v >> 27; v *= 0x94d049bb133111ebUL;
+                    v ^= v >> 31;
+                    return (nuint)v;
+                }
+                else
+                {
+                    uint v = (uint)x;
+                    v ^= v >> 16; v *= 0x45d9f3bu;
+                    v ^= v >> 16;
+                    return (nuint)v;
+                }
             }
         }
 

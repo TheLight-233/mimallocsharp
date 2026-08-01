@@ -15,10 +15,13 @@ namespace Mimalloc
 
         private static void qround(uint* x, int a, int b, int c, int d)
         {
-            x[a] += x[b]; x[d] = rotl(x[d] ^ x[a], 16);
-            x[c] += x[d]; x[b] = rotl(x[b] ^ x[c], 12);
-            x[a] += x[b]; x[d] = rotl(x[d] ^ x[a],  8);
-            x[c] += x[d]; x[b] = rotl(x[b] ^ x[c],  7);
+            unchecked
+            {
+                x[a] += x[b]; x[d] = rotl(x[d] ^ x[a], 16);
+                x[c] += x[d]; x[b] = rotl(x[b] ^ x[c], 12);
+                x[a] += x[b]; x[d] = rotl(x[d] ^ x[a],  8);
+                x[c] += x[d]; x[b] = rotl(x[b] ^ x[c],  7);
+            }
         }
 
         private static void chacha_block(mi_random_ctx_t* ctx)
@@ -41,15 +44,15 @@ namespace Mimalloc
             }
 
             // Add scrambled data to initial state
-            for (int i = 0; i < 16; i++) ctx->output[i] = x[i] + ctx->input[i];
+            for (int i = 0; i < 16; i++) ctx->output[i] = unchecked(x[i] + ctx->input[i]);
             ctx->output_available = 16;
 
             // Increment counter
-            ctx->input[12] += 1;
+            ctx->input[12] = unchecked(ctx->input[12] + 1);
             if (ctx->input[12] == 0)
             {
-                ctx->input[13] += 1;
-                if (ctx->input[13] == 0) ctx->input[14] += 1;
+                ctx->input[13] = unchecked(ctx->input[13] + 1);
+                if (ctx->input[13] == 0) ctx->input[14] = unchecked(ctx->input[14] + 1);
             }
         }
 
@@ -83,7 +86,7 @@ namespace Mimalloc
             for (int i = 0; i < 8; i++) ctx->input[i + 4] = read32(key, i);
             ctx->input[12] = 0;
             ctx->input[13] = 0;
-            ctx->input[14] = (uint)nonce;
+            ctx->input[14] = unchecked((uint)nonce);
             ctx->input[15] = (uint)(nonce >> 32);
         }
 
@@ -93,7 +96,7 @@ namespace Mimalloc
             MiLibc.mi_memcpy(ctx_new->input, ctx->input, 16 * sizeof(uint));
             ctx_new->input[12] = 0;
             ctx_new->input[13] = 0;
-            ctx_new->input[14] = (uint)nonce;
+            ctx_new->input[14] = unchecked((uint)nonce);
             ctx_new->input[15] = (uint)(nonce >> 32);
             chacha_block(ctx_new);
         }
@@ -123,7 +126,7 @@ namespace Mimalloc
         {
             nuint x = (nuint)(ulong)MiPlatform.ClockNow() ^ extra_seed;
             nuint max = ((x ^ (x >> 17)) & 0x0F) + 1;
-            for (nuint i = 0; i < max || x == 0; i++, x++)
+            for (nuint i = 0; i < max || x == 0; i++, x = unchecked(x + 1))
                 x = MiLibc._mi_random_shuffle(x);
             return x;
         }
@@ -134,10 +137,10 @@ namespace Mimalloc
             if (use_weak || !MiPlatform.RandomBytes(key, 32))
             {
                 nuint v = _mi_os_random_weak(0);
-                for (int i = 0; i < 8; i++, v++)
+                for (int i = 0; i < 8; i++, v = unchecked(v + 1))
                 {
                     v = MiLibc._mi_random_shuffle(v);
-                    *((uint*)key + i) = (uint)v;
+                    *((uint*)key + i) = unchecked((uint)v);
                 }
                 ctx->weak = 1;
             }
